@@ -1,0 +1,239 @@
+//! Read-only collectors. All sysfs discovery is relative to one root, including in tests.
+use serde::Serialize;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+// Compile only literal patterns, once per call site.
+macro_rules! re {
+    ($pattern:literal) => {{
+        static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new($pattern).expect("static sensor expression")
+        });
+        &*PATTERN
+    }};
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Power,
+    Voltage,
+    Current,
+    Vid,
+    Limit,
+    Temperature,
+    CpuClock,
+    Fan,
+    Clock,
+    Percent,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sensor {
+    pub id: String,
+    pub label: String,
+    pub kind: Kind,
+    pub value: Option<f64>,
+    pub method: &'static str,
+    pub source: String,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_mv: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_temp_id: Option<String>,
+    pub shared_policy: bool,
+}
+
+type Reading = Result<f64, &'static str>;
+impl Sensor {
+    pub fn new(
+        id: impl Into<String>,
+        label: &str,
+        kind: Kind,
+        reading: Reading,
+        method: &'static str,
+        source: &str,
+    ) -> Self {
+        let (value, status) = match reading {
+            Ok(v) if v.abs() <= 1e9 => (Some(v), ""),
+            Err(reason) => (None, reason),
+            _ => (None, "unavailable"),
+        };
+        Self {
+            id: id.into(),
+            label: clean(label),
+            kind,
+            value,
+            method,
+            source: clean(source),
+            status,
+            raw_mv: None,
+            scale: None,
+            sample_ms: None,
+            core_temp_id: None,
+            shared_policy: false,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Group {
+    pub id: String,
+    pub kind: &'static str,
+    pub label: String,
+    pub detail: String,
+    pub sensors: Vec<Sensor>,
+}
+impl Group {
+    pub fn new(id: impl Into<String>, kind: &'static str, label: &str, detail: &str) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            label: clean(label),
+            detail: clean(detail),
+            sensors: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Snapshot {
+    pub groups: Vec<Group>,
+    pub truncated: bool,
+}
+
+pub fn clean(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
+        .take(240).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
+}
+
+fn bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut buf = vec![];
+    File::open(path)?.take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(buf)
+}
+fn text(path: impl AsRef<Path>) -> String {
+    bytes(path.as_ref(), 4096)
+        .map(|data| String::from_utf8_lossy(&data).trim().to_owned())
+        .unwrap_or_default()
+}
+fn number(path: impl AsRef<Path>) -> Result<i64, &'static str> {
+    let data = bytes(path.as_ref(), 64).map_err(|e| {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            "denied"
+        } else {
+            "unavailable"
+        }
+    })?;
+    String::from_utf8_lossy(&data)
+        .trim()
+        .parse()
+        .map_err(|_| "unavailable")
+}
+fn entries(dir: impl AsRef<Path>) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .take(2048)
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    paths.sort();
+    paths
+}
+fn name(p: &Path) -> &str {
+    p.file_name().and_then(|s| s.to_str()).unwrap_or("")
+}
+fn resolve(path: &Path, root: &Path) -> Option<PathBuf> {
+    path.canonicalize()
+        .ok()
+        .filter(|p| p.starts_with(root) && p != root)
+}
+fn natural(s: &str) -> String {
+    re!(r"[0-9]+")
+        .replace_all(s, |m: &regex::Captures<'_>| format!("{:0>10}", &m[0]))
+        .into_owned()
+}
+
+mod cpu;
+mod hwmon;
+pub mod memory;
+mod power;
+mod supply;
+pub struct Collector {
+    cpu: String,
+    amd: std::collections::HashMap<String, String>,
+    root: PathBuf,
+    energy: std::collections::HashMap<PathBuf, power::Counter>,
+}
+impl Collector {
+    pub fn system() -> Self {
+        use std::io::{BufRead, BufReader};
+        let cpu = File::open("/proc/cpuinfo")
+            .ok()
+            .and_then(|f| {
+                BufReader::new(f)
+                    .lines()
+                    .take(128)
+                    .map_while(Result::ok)
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        (k.trim() == "model name").then(|| clean(v))
+                    })
+            })
+            .unwrap_or_default();
+        Self {
+            root: PathBuf::from("/sys"),
+            cpu,
+            amd: hwmon::amd_names(),
+            energy: Default::default(),
+        }
+    }
+    pub fn snapshot(&mut self) -> Snapshot {
+        let (mut groups, paths) = supply::collect(&self.root);
+        groups.extend(hwmon::collect(self, &paths));
+        groups.extend(power::collect(&self.root, &mut self.energy));
+        cpu::combine(self, &mut groups);
+        let order = [
+            "cpu_power",
+            "cpu",
+            "memory",
+            "gpu",
+            "board",
+            "supply",
+            "storage",
+            "other",
+        ];
+        groups.retain(|g| !g.sensors.is_empty());
+        groups.sort_by_key(|g| (order.iter().position(|k| *k == g.kind), g.id.clone()));
+        let mut truncated = groups.len() > 80;
+        groups.truncate(80);
+        let mut room = 512;
+        for g in &mut groups {
+            g.sensors.sort_by_cached_key(|s| {
+                (
+                    s.kind,
+                    matches!(s.method, "raw" | "estimated"),
+                    natural(&s.id),
+                )
+            });
+            truncated |= g.sensors.len() > room;
+            g.sensors.truncate(room);
+            room -= g.sensors.len();
+        }
+        groups.retain(|g| !g.sensors.is_empty());
+        Snapshot { groups, truncated }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,409 @@
+use crate::model::{Model, Row, View};
+use crate::sensors::{Kind, Sensor, memory::Inventory};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+pub fn clip(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text.width() <= width {
+        return text.into();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for part in text.graphemes(true) {
+        used += part.width();
+        if used >= width {
+            break;
+        }
+        out.push_str(part);
+    }
+    out.push('…');
+    out
+}
+fn pad(text: &str, width: usize) -> String {
+    let mut out = clip(text, width);
+    out.push_str(&" ".repeat(width.saturating_sub(out.width())));
+    out
+}
+pub fn value(r: &Sensor, n: Option<f64>) -> String {
+    let Some(v) = n else { return "—".into() };
+    match r.kind {
+        Kind::Power if r.method == "rapl_service" => format!("{v:.0} W"),
+        Kind::Power | Kind::Limit => format!("{v:.1} W"),
+        Kind::Voltage | Kind::Vid => format!("{v:.3} V"),
+        Kind::Current => format!("{v:.3} A"),
+        Kind::Temperature => format!("{v:.1} °C"),
+        Kind::Fan => format!("{v:.0} RPM"),
+        Kind::CpuClock | Kind::Clock => format!("{v:.0} MHz"),
+        Kind::Percent => format!("{v:.0} %"),
+    }
+}
+fn hint(r: &Sensor) -> String {
+    let mut description = match r.method {
+        "raw" => "raw input",
+        "driver_avg" => "driver average",
+        "limit" => "limit, not draw",
+        "request" => "requested VID",
+        "contract" => "negotiated, not draw",
+        "counter" => "energy delta",
+        "firmware" => "firmware VID",
+        "estimated" => "estimated V × A",
+        "hwinfo_profile" => "HWiNFO estimate",
+        "rapl_service" => "RAPL service average",
+        "scaling_clock" => "scaling frequency",
+        _ => "driver reading",
+    }
+    .to_owned();
+    if r.shared_policy {
+        description.push_str(" · shared policy");
+    }
+    if let (Some(mv), Some(k)) = (r.raw_mv, r.scale) {
+        description.push_str(&format!(" · {mv} mV × {k}"));
+    }
+    if r.status.is_empty() {
+        description
+    } else {
+        format!("{} · {description}", r.status.replace('_', " "))
+    }
+}
+fn inspector(r: &Sensor) -> String {
+    format!("{} · {} · {}", r.label, hint(r), r.source)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tone {
+    Body,
+    Device,
+    Muted,
+    Warning,
+    Current,
+    Focus,
+    Active,
+}
+pub struct Line {
+    pub text: String,
+    pub tone: Tone,
+    pub accent: Option<(std::ops::Range<usize>, Tone)>,
+    pub detail: String,
+    pub group: Option<String>,
+}
+impl Line {
+    pub fn new(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            text: text.into(),
+            tone,
+            accent: None,
+            detail: String::new(),
+            group: None,
+        }
+    }
+}
+pub struct Table {
+    label: usize,
+    count: usize,
+    cell: usize,
+    source: usize,
+}
+impl Table {
+    pub fn new(width: usize) -> Self {
+        let count = if width >= 72 {
+            4
+        } else if width >= 60 {
+            3
+        } else {
+            1
+        };
+        let cell = if width >= 90 { 12 } else { 11 };
+        let source = if width >= 106 {
+            (width - 86).min(46)
+        } else {
+            0
+        };
+        Self {
+            label: width.saturating_sub(count * cell + source + 4),
+            count,
+            cell,
+            source,
+        }
+    }
+    pub fn header(&self) -> Line {
+        let mut text = format!("   {}", pad("Sensor", self.label));
+        for title in ["Current", "Min", "Max", "Avg"].iter().take(self.count) {
+            text.push_str(&format!("{title:>w$}", w = self.cell));
+        }
+        if self.source > 0 {
+            text.push_str("   Source");
+        }
+        Line::new(text, Tone::Muted)
+    }
+    pub fn rows(&self, model: &Model) -> Vec<Line> {
+        let mut lines = vec![];
+        for row in model.rows() {
+            let line = match row {
+                Row::Group(g, count) => {
+                    let marker = if model.collapsed.contains(&g.id) {
+                        '+'
+                    } else {
+                        '−'
+                    };
+                    let mut heading = format!("  {marker} {}  ({count})", g.label);
+                    let width = self.label + self.cell * self.count + self.source + 4;
+                    if heading.width() + 2 + g.detail.width() <= width && g.label != g.detail {
+                        heading.push_str("  ");
+                        heading.push_str(&g.detail);
+                    }
+                    let mut line = Line::new(heading, Tone::Device);
+                    line.detail = if g.detail.is_empty() {
+                        g.label.clone()
+                    } else {
+                        g.detail.clone()
+                    };
+                    line.group = Some(g.id.clone());
+                    line
+                }
+                Row::Sensor(g, s, clock) => {
+                    let mut label = s.label.clone();
+                    let mut detail = inspector(s);
+                    if let Some(c) = clock {
+                        label = format!("{label} · {}", value(c, c.value));
+                        detail =
+                            format!("{} · {}  |  {} · {}", s.label, s.source, hint(c), c.source);
+                    } else if s.method == "hwinfo_profile" || s.method == "estimated" {
+                        label.push_str(" ~");
+                    }
+                    let mut text = format!("   {}", pad(&label, self.label));
+                    let start = text.len();
+                    let stats = model.stats(g, s);
+                    let cells = [
+                        s.value,
+                        stats.map(|h| h.min),
+                        stats.map(|h| h.max),
+                        stats.map(|h| h.avg),
+                    ];
+                    let mut end = start;
+                    for (i, n) in cells.into_iter().take(self.count).enumerate() {
+                        let val = clip(&value(s, n), self.cell - 1);
+                        text.push_str(&" ".repeat(self.cell.saturating_sub(val.width())));
+                        text.push_str(&val);
+                        if i == 0 {
+                            end = text.len()
+                        }
+                    }
+                    if self.source > 0 {
+                        text.push_str("   ");
+                        text.push_str(&clip(&hint(s), self.source - 3));
+                    }
+                    let mut line = Line::new(text, Tone::Body);
+                    line.accent = Some((
+                        start..end,
+                        if s.value.is_none() {
+                            Tone::Warning
+                        } else {
+                            Tone::Current
+                        },
+                    ));
+                    line.detail = detail;
+                    line.group = Some(g.id.clone());
+                    line
+                }
+            };
+            lines.push(line);
+        }
+        lines
+    }
+}
+fn capacity(mib: u64) -> String {
+    if mib.is_multiple_of(1024) {
+        format!("{} GiB", mib / 1024)
+    } else {
+        format!("{mib} MiB")
+    }
+}
+fn fields(items: &[&str]) -> String {
+    items
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+fn wrap(lines: &mut Vec<Line>, text: &str, width: usize) {
+    let mut part = String::new();
+    for word in text.split_whitespace() {
+        if !part.is_empty() && part.width() + word.width() + 1 > width.saturating_sub(5) {
+            lines.push(Line::new(format!("    {part}"), Tone::Body));
+            part.clear();
+        }
+        if !part.is_empty() {
+            part.push(' ')
+        }
+        for g in word.graphemes(true) {
+            if part.width() + g.width() > width.saturating_sub(5) {
+                lines.push(Line::new(format!("    {part}"), Tone::Body));
+                part.clear();
+            }
+            part.push_str(g);
+        }
+    }
+    if !part.is_empty() {
+        lines.push(Line::new(format!("    {part}"), Tone::Body));
+    }
+}
+pub fn modules(inv: &Inventory, width: usize) -> Vec<Line> {
+    let mut lines = vec![];
+    if inv.modules.is_empty() {
+        let message = if inv.firmware {
+            "No populated slots reported by firmware."
+        } else {
+            "Firmware module details unavailable."
+        };
+        lines.push(Line::new(format!("  {message}"), Tone::Warning));
+    } else {
+        let total = capacity(inv.modules.iter().map(|m| m.size_mib).sum());
+        lines.push(Line::new(
+            format!(
+                "  {total} · {} populated slots · Firmware",
+                inv.modules.len()
+            ),
+            Tone::Current,
+        ));
+    }
+    for m in &inv.modules {
+        let ranks = m.ranks.map(|n| format!("{n}R")).unwrap_or_default();
+        let header = fields(&[
+            &m.slot,
+            &m.bank,
+            &capacity(m.size_mib),
+            &m.kind,
+            &m.form,
+            &ranks,
+        ]);
+        let mut line = Line::new(format!("  {header}"), Tone::Device);
+        line.detail = header;
+        lines.push(line);
+        let maker = if m.manufacturer_source == "part_number" {
+            format!("{} (part-number match)", m.manufacturer)
+        } else {
+            m.manufacturer.clone()
+        };
+        wrap(&mut lines, &fields(&[&maker, &m.part]), width);
+        let mut config = vec![];
+        if let Some(r) = m.configured_mts {
+            config.push(format!("Configured {r} MT/s"));
+            if m.kind.starts_with("DDR") || m.kind.starts_with("LPDDR") {
+                config.push(format!("{:.1} MHz equiv.", f64::from(r) / 2.0));
+            }
+        }
+        if let Some(mv) = m.configured_mv {
+            config.push(format!("Configured {:.3} V", f64::from(mv) / 1000.));
+        }
+        if let Some(r) = m.max_mts {
+            config.push(format!("Max {r} MT/s"));
+        }
+        wrap(&mut lines, &config.join(" · "), width);
+    }
+    lines.push(Line::new("  Stored SPD · CL-tRCD-tRP-tRAS", Tone::Current));
+    if inv.spd.iter().all(|d| d.profiles.is_empty()) {
+        lines.push(Line::new(
+            "  No readable SPD timing profiles.",
+            Tone::Warning,
+        ));
+    }
+    for d in &inv.spd {
+        let header = fields(&[&d.address, d.kind, &d.manufacturer, &d.part]);
+        let mut line = Line::new(format!("  {header}"), Tone::Device);
+        line.detail = header;
+        lines.push(line);
+        for p in &d.profiles {
+            let [a, b, c, e] = p.cycles;
+            let name = if p.kind == "xmp" {
+                format!("XMP 2.0 #{}", p.number)
+            } else {
+                "JEDEC base".into()
+            };
+            wrap(
+                &mut lines,
+                &format!(
+                    "{name} · {} MT/s · {a}-{b}-{c}-{e} · {:.3} V",
+                    p.rate,
+                    f64::from(p.mv) / 1000.
+                ),
+                width,
+            );
+        }
+    }
+    if inv.spd_unreadable > 0 {
+        lines.push(Line::new(
+            format!("  Unreadable SPD devices: {}", inv.spd_unreadable),
+            Tone::Warning,
+        ));
+    }
+    lines
+}
+pub fn plain(model: &Model) -> String {
+    let mut report = "Rusty HWInfo · All sensors\n".to_owned();
+    for g in &model.snapshot.groups {
+        report.push_str(&format!("\n{}  [{}]\n", g.label, g.detail));
+        for s in &g.sensors {
+            report.push_str(&format!(
+                "  {}: {}  ({}, {})\n",
+                s.label,
+                value(s, s.value),
+                hint(s),
+                s.source
+            ));
+        }
+    }
+    if model.snapshot.groups.is_empty() {
+        report.push_str("No sensors exposed by the kernel.\n");
+    }
+    if model.snapshot.truncated {
+        report.push_str("Sensor list truncated.\n");
+    }
+    report
+}
+pub fn tabs(view: View, width: usize) -> Line {
+    let mut line = Line::new("", Tone::Body);
+    let titles = if width >= 52 {
+        ["1 Electrical", "2 Temperature", "3 All", "4 Modules"]
+    } else {
+        ["1 Elec", "2 Temp", "3 All", "4 RAM"]
+    };
+    for (title, v) in titles.into_iter().zip(crate::model::TABS) {
+        let start = line.text.len();
+        if v == view {
+            line.text.push_str(&format!("[{title}]"));
+            line.accent = Some((start..line.text.len(), Tone::Active));
+        } else {
+            line.text.push_str(&format!(" {title} "));
+        }
+        line.text.push(' ');
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clipping_preserves_graphemes_and_columns() {
+        assert_eq!(clip("电压 A", 3), "电…");
+        assert_eq!(clip("e\u{301}bcde", 2), "e\u{301}…");
+        for w in 40..150 {
+            let table = Table::new(w);
+            assert!(table.header().text.width() <= w);
+            assert!(tabs(View::Temperature, w).text.width() <= w);
+        }
+    }
+    #[test]
+    fn missing_not_zero_and_estimates_explained() {
+        let mut r = Sensor::new("v", "rail", Kind::Voltage, Ok(1.4), "hwinfo_profile", "in1");
+        r.scale = Some(2);
+        r.raw_mv = Some(700);
+        assert!(hint(&r).contains("700 mV × 2"));
+        assert_eq!(value(&r, None), "—");
+        assert_eq!(value(&r, Some(0.)), "0.000 V");
+    }
+}
