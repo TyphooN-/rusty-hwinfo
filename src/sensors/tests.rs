@@ -58,6 +58,7 @@ fn pci_gpu_and_power_units() {
     assert_eq!(groups.len(), 1);
     let g = &groups[0];
     assert_eq!(g.id, "gpu:0000:03:00.0");
+    assert_eq!(find(g, "Total GPU Power Draw").value, Some(28.5));
     let p = find(g, "GPU power (PPT)");
     assert_eq!((p.value, p.method), (Some(28.5), "driver_avg"));
     assert_eq!(find(g, "GPU power (PPT) limit").value, Some(250.0));
@@ -180,6 +181,89 @@ fn battery_rate_and_negotiated_usb_are_not_the_same() {
     assert_eq!(find(&groups[0], "Battery power (rate)").value, Some(18.0));
     assert_eq!(groups[1].sensors.len(), 2);
     assert!(groups[1].sensors.iter().all(|s| s.method == "contract"));
+}
+
+#[test]
+fn power_totals_exclude_aliases_limits_subdomains_and_extra_rails() {
+    let t = Tree::new();
+    t.put("devices/system/cpu", &[("present", "0")]);
+    t.put(
+        "devices/system/cpu/cpu0/topology",
+        &[("physical_package_id", "0")],
+    );
+    t.put(
+        "class/powercap/intel-rapl:0",
+        &[
+            ("name", "package-0"),
+            ("power_uw", "50400000"),
+            ("constraint_0_power_limit_uw", "150000000"),
+        ],
+    );
+    t.put(
+        "class/powercap/intel-rapl:0:0",
+        &[("name", "core"), ("power_uw", "39000000")],
+    );
+    t.put(
+        "class/hwmon/hwmon0",
+        &[("name", "pmbus"), ("power1_input", "90000000")],
+    );
+    for (index, slot, avg) in [
+        (1, "03", "99000000"),
+        (2, "07", "8750000"),
+        (3, "03", "5000000"),
+    ] {
+        let device = format!("devices/0000:{slot}:00.0/hwmon/hwmon{index}");
+        let chip = t.put(&device, &[("name", "amdgpu"), ("power1_average", avg)]);
+        if index == 1 {
+            t.put(
+                &device,
+                &[
+                    ("power1_input", "5250000"),
+                    ("power2_input", "2000000"),
+                    ("power1_cap", "200000000"),
+                ],
+            );
+        }
+        t.link(&format!("class/hwmon/hwmon{index}"), &chip);
+    }
+    let check = |gpu, system, method| {
+        let mut totals: Vec<_> = t
+            .read()
+            .into_iter()
+            .flat_map(|g| g.sensors)
+            .filter(|r| r.label.starts_with("Total "))
+            .collect();
+        totals.sort_by(|a, b| a.label.cmp(&b.label));
+        assert_eq!(totals.len(), 2);
+        assert_eq!(
+            (totals[0].label.as_str(), totals[0].value, totals[0].method),
+            ("Total GPU Power Draw", gpu, "sum")
+        );
+        assert_eq!(
+            (totals[1].label.as_str(), totals[1].value, totals[1].method),
+            ("Total System Power Draw", system, method)
+        );
+    };
+    check(Some(14.0), Some(64.4), "package_gpu");
+    t.put(
+        "class/powercap/intel-rapl-mmio:0",
+        &[("name", "package-0"), ("power_uw", "49000000")],
+    );
+    t.put(
+        "class/powercap/intel-rapl:1",
+        &[("name", "package-1"), ("power_uw", "20000000")],
+    );
+    check(Some(14.0), Some(84.4), "package_gpu");
+    t.put(
+        "devices/0000:07:00.0/power",
+        &[("runtime_status", "suspended")],
+    );
+    check(None, None, "package_gpu");
+    t.put(
+        "class/powercap/intel-rapl:2",
+        &[("name", "psys"), ("power_uw", "111500000")],
+    );
+    check(None, Some(111.5), "reading");
 }
 
 #[test]

@@ -69,6 +69,14 @@ before sharing. The program does not export DIMM serial numbers.
   USB-C contracts are not measured load, and overlapping domains are not summed.
   Battery power is a magnitude; the group status shows charge direction. `~`
   marks estimates, including voltage × current on unambiguous PMBus pages.
+- **Total GPU Power Draw** sums one primary `power1` reading per reporting GPU,
+  preferring input over driver average and counting duplicate PCI channels once.
+  **Total System Power Draw** uses a readable RAPL platform (PSys) meter when
+  available. Otherwise **~** marks a CPU package + GPU estimate, not wall power. It
+  excludes other loads such as drives, fans and PSU losses. Integrated GPU and
+  package telemetry can overlap. No estimate is shown without both kinds of input;
+  a missing sample makes the affected sum unavailable, not zero. Min, Max and Avg
+  track the combined readings, not the individual devices’ peaks.
 - **CPU:** CPUFreq uses `cpuinfo_cur_freq` or the driver's `scaling_cur_freq`,
   never a configured maximum. A scaling frequency may reflect a requested state.
   SMT siblings share a physical-core row when topology is available. Policies
@@ -95,7 +103,9 @@ Some kernels expose only a subset of a device's sensors. Missing, sleeping and
 permission-denied devices do not require running the TUI as root. When a package
 energy counter is denied, the app can read a fresh, matching snapshot from the
 optional [Omarchy RAPL sampler][sampler] at `/run/omarchy-hwinfo/power.json`.
-It does not install or start that service, change permissions, load drivers or
+Package power is displayed to one decimal place, like GPU power. Sampler 1.6.0
+and later supplies tenths; older whole-watt samples still work and show `.0`.
+The app does not install or start that service, change permissions, load drivers or
 probe raw I²C buses. Without a readable source, the value stays unavailable.
 
 ## Development

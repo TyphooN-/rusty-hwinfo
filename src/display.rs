@@ -30,7 +30,6 @@ fn pad(text: &str, width: usize) -> String {
 pub fn value(r: &Sensor, n: Option<f64>) -> String {
     let Some(v) = n else { return "—".into() };
     match r.kind {
-        Kind::Power if r.method == "rapl_service" => format!("{v:.0} W"),
         Kind::Power | Kind::Limit => format!("{v:.1} W"),
         Kind::Voltage | Kind::Vid => format!("{v:.3} V"),
         Kind::Current => format!("{v:.3} A"),
@@ -44,6 +43,8 @@ fn hint(r: &Sensor) -> String {
     let mut description = match r.method {
         "raw" => "raw input",
         "driver_avg" => "driver average",
+        "sum" => "GPU sum",
+        "package_gpu" => "CPU + GPU estimate, not wall power",
         "limit" => "limit, not draw",
         "request" => "requested VID",
         "contract" => "negotiated, not draw",
@@ -170,6 +171,8 @@ impl Table {
                         label = format!("{label} · {}", value(c, c.value));
                         detail =
                             format!("{} · {}  |  {} · {}", s.label, s.source, hint(c), c.source);
+                    } else if s.method == "package_gpu" {
+                        label.insert_str(0, "~ ");
                     } else if s.method == "hwinfo_profile" || s.method == "estimated" {
                         label.push_str(" ~");
                     }
@@ -396,6 +399,35 @@ mod tests {
             assert!(table.header().text.width() <= w);
             assert!(tabs(View::Temperature, w).text.width() <= w);
         }
+    }
+    #[test]
+    fn package_power_uses_tenths_in_reports_and_history() {
+        use crate::sensors::{Group, Snapshot};
+        let mut model = Model::default();
+        for (stamp, watts) in [(1, 50.0), (2, 52.4)] {
+            let mut cpu = Group::new("pkg", "cpu", "CPU", "");
+            let mut power = Sensor::new(
+                "pkg",
+                "Package power",
+                Kind::Power,
+                Ok(watts),
+                "rapl_service",
+                "omarchy-hwinfo-rapl",
+            );
+            power.sample_ms = Some(stamp);
+            cpu.sensors.push(power);
+            model.update(Snapshot {
+                groups: vec![cpu],
+                truncated: false,
+            });
+        }
+        for view in [View::Electrical, View::All] {
+            model.view = view;
+            let rows = Table::new(80).rows(&model);
+            let cells = rows[1].text.split_whitespace().collect::<Vec<_>>();
+            assert_eq!(cells.join(" "), "Package power 52.4 W 50.0 W 52.4 W 51.2 W");
+        }
+        assert!(plain(&model).contains("Package power: 52.4 W  (RAPL service average,"));
     }
     #[test]
     fn missing_not_zero_and_estimates_explained() {

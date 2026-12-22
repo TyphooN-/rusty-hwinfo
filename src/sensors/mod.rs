@@ -202,6 +202,7 @@ impl Collector {
         let (mut groups, paths) = supply::collect(&self.root);
         groups.extend(hwmon::collect(self, &paths));
         groups.extend(power::collect(&self.root, &mut self.energy));
+        power::add_totals(&mut groups);
         cpu::combine(self, &mut groups);
         let order = [
             "cpu_power",

@@ -19,7 +19,7 @@ struct Record {
 struct Zone {
     zone: String,
     name: String,
-    watts: u16,
+    watts: f64,
 }
 fn package() -> &'static regex::Regex {
     re!(r"^package-([0-9]{1,6})(?:-die-([0-9]{1,6}))?$")
@@ -53,7 +53,8 @@ fn parse(data: &[u8], now: u64) -> Option<Record> {
         if !seen.insert(&z.zone)
             || !rapl().is_match(&z.zone)
             || !package().is_match(&z.name)
-            || z.watts > 10000
+            || !(0.0..=10000.0).contains(&z.watts)
+            || (z.watts * 10.0).fract() != 0.0
         {
             return None;
         }
@@ -227,7 +228,7 @@ pub(super) fn collect(root: &Path, previous: &mut HashMap<PathBuf, Counter>) -> 
                         .and_then(|r| {
                             let z = r.zones.iter().find(|z| z.zone == zone && z.name == raw)?;
                             stamp = Some(r.sampled_ms);
-                            Some(f64::from(z.watts))
+                            Some(z.watts)
                         })
                         .ok_or("sampler_unavailable")
                 }
@@ -276,6 +277,116 @@ pub(super) fn collect(root: &Path, previous: &mut HashMap<PathBuf, Counter>) -> 
         .collect()
 }
 
+// Select one primary channel per device before CPU topology merges or display limits.
+// Keep aliases for inspection, but never sum them or nested RAPL domains.
+pub(super) fn add_totals(groups: &mut [Group]) {
+    use std::collections::BTreeMap;
+    #[derive(Clone, Copy)]
+    struct Input<'a> {
+        group: usize,
+        row: usize,
+        value: Reading,
+        rank: (bool, bool, bool, &'a str),
+    }
+    let mut gpus = BTreeMap::new();
+    let mut packages = BTreeMap::new();
+    let mut platform = BTreeMap::new();
+    for (i, g) in groups.iter().enumerate() {
+        for (j, row) in g
+            .sensors
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.kind == Kind::Power)
+        {
+            let (devices, key) = match g.kind {
+                "gpu" if matches!(row.id.as_str(), "power1_input" | "power1_average") => {
+                    (&mut gpus, g.id.split(":hwmon").next().unwrap_or_default())
+                }
+                "cpu_power" => {
+                    let Some(zone) = g.id.strip_prefix("powercap:") else {
+                        continue;
+                    };
+                    if !rapl().is_match(zone) || row.id.split('/').next() != Some(zone) {
+                        continue;
+                    }
+                    if re!(r"^CPU package [0-9]+$").is_match(&g.label) {
+                        (&mut packages, g.label.as_str())
+                    } else if g.label == "Power domains · psys" {
+                        (&mut platform, "psys")
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            // Prefer a valid reading, then direct input, then MSR over MMIO.
+            let value = row
+                .value
+                .filter(|v| *v >= 0.0)
+                .ok_or(if row.status.is_empty() {
+                    "unavailable"
+                } else {
+                    row.status
+                });
+            let rank = (
+                value.is_err(),
+                row.method != "reading",
+                g.id.starts_with("powercap:intel-rapl-"),
+                g.id.as_str(),
+            );
+            let candidate = Input {
+                group: i,
+                row: j,
+                value,
+                rank,
+            };
+            let best = devices.entry(key).or_insert(candidate);
+            if rank < best.rank {
+                *best = candidate;
+            }
+        }
+    }
+    let gpu: Reading = gpus.values().map(|v| v.value).sum();
+    let gpu_row = gpus.values().next().map(|v| {
+        (
+            v.group,
+            Sensor::new(
+                "total/gpu",
+                "Total GPU Power Draw",
+                Kind::Power,
+                gpu,
+                "sum",
+                &format!("GPU × {}", gpus.len()),
+            ),
+        )
+    });
+    let title = "Total System Power Draw";
+    if let Some(input) = platform.get("psys").filter(|v| v.value.is_ok()) {
+        let (i, j) = (input.group, input.row);
+        let row = &mut groups[i].sensors[j];
+        row.label = title.to_owned();
+        row.source = format!("Platform (PSys) · {}", row.source);
+    } else if let Some(first) = packages.values().next()
+        && gpu_row.is_some()
+    {
+        let cpu: Reading = packages.values().map(|v| v.value).sum();
+        let source = format!("CPU × {} + GPU × {}", packages.len(), gpus.len());
+        let estimate = cpu.and_then(|c| gpu.map(|v| c + v));
+        let i = first.group;
+        groups[i].sensors.push(Sensor::new(
+            "total/system",
+            title,
+            Kind::Power,
+            estimate,
+            "package_gpu",
+            &source,
+        ));
+    }
+    if let Some((i, row)) = gpu_row {
+        groups[i].sensors.push(row);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,8 +405,8 @@ mod tests {
         assert_eq!(b.watts(&a), Ok(5.));
         a.energy = 34_000_000;
         assert!(b.watts(&a).is_err());
-        b.energy = 94_000_000;
-        assert_eq!(b.watts(&a), Ok(30.));
+        b.energy = 94_800_000;
+        assert_eq!(b.watts(&a), Ok(30.4));
         b.at = a.at;
         assert!(b.watts(&a).is_err());
     }
@@ -304,7 +415,16 @@ mod tests {
         let entry = r#"{"zone":"intel-rapl:a","name":"package-1","watts":52}"#;
         let doc = |s: &str| format!(r#"{{"version":1,"sampled_ms":5000,"zones":[{s}]}}"#);
         let data = doc(entry);
-        assert_eq!(parse(data.as_bytes(), 13000).unwrap().zones[0].watts, 52);
+        for (reading, expected) in [
+            ("52", 52.0),
+            ("52.4", 52.4),
+            ("0.0", 0.0),
+            ("10000.0", 10000.0),
+        ] {
+            let sample = data.replace("52", reading);
+            let record = parse(sample.as_bytes(), 13000).expect("valid package watts");
+            assert_eq!(record.zones[0].watts, expected);
+        }
         for now in [4999, 13001] {
             assert!(parse(data.as_bytes(), now).is_none());
         }
@@ -312,7 +432,10 @@ mod tests {
             doc(&format!("{entry},{entry}")),
             format!("[1,5000,[{entry}]]"),
             doc(r#"["intel-rapl:a","package-1",52]"#),
-            data.replace("52", "10001"),
+            data.replace("52", "10000.1"),
+            data.replace("52", "-0.1"),
+            data.replace("52", "52.44"),
+            data.replace("52", r#""52.4""#),
             data.replace("52", "true"),
             data.replace("package-1", "dram"),
             data.replace("52", r#"5,"watts":5"#),
