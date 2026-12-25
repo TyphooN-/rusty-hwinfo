@@ -116,7 +116,7 @@ impl Screen {
         self.cursor = 0;
         self.top = 0;
         self.notice = None;
-        if v == View::Modules && self.inventory.is_none() {
+        if v == View::Memory && self.inventory.is_none() {
             self.load()?;
         }
         Ok(())
@@ -132,25 +132,24 @@ impl Screen {
             self.help = false;
             return Ok(true);
         }
-        let modules = self.model.view == View::Modules;
         match key.code {
             Esc => return Ok(false),
             Char('?') => self.help = true,
-            Char(n @ '1'..='4') => self.switch(TABS[n as usize - '1' as usize])?,
+            Char(n @ '1'..='6') => self.switch(TABS[n as usize - '1' as usize])?,
             Tab | Right | BackTab | Left => {
                 let index = TABS
                     .iter()
                     .position(|v| *v == self.model.view)
                     .unwrap_or_default();
                 let step = if matches!(key.code, BackTab | Left) {
-                    3
+                    TABS.len() - 1
                 } else {
                     1
                 };
-                self.switch(TABS[(index + step) % 4])?;
+                self.switch(TABS[(index + step) % TABS.len()])?;
             }
             Char('s' | 'S') => self.compact = !self.compact,
-            Char('r' | 'R') if modules => self.load()?,
+            Char('r' | 'R') if self.model.view == View::Memory => self.load()?,
             Char('r' | 'R') => {
                 self.model.reset();
                 self.notice = Some((Instant::now(), "Statistics reset"));
@@ -161,7 +160,7 @@ impl Screen {
             PageDown => self.cursor = self.cursor.saturating_add(self.page),
             Home => self.cursor = 0,
             End => self.cursor = self.lines.len().saturating_sub(1),
-            Enter if !modules => {
+            Enter => {
                 if let Some(id) = self.lines.get(self.cursor).and_then(|l| l.group.as_ref()) {
                     self.cursor = self
                         .lines
@@ -173,13 +172,19 @@ impl Screen {
                     }
                 }
             }
-            Char('g' | 'G') if !modules => {
-                if self.model.collapsed.is_empty() {
-                    self.model
-                        .collapsed
-                        .extend(self.model.snapshot.groups.iter().map(|g| g.id.clone()));
-                } else {
-                    self.model.collapsed.clear()
+            Char('g' | 'G') => {
+                let devices = self
+                    .lines
+                    .iter()
+                    .filter(|l| l.tone == Tone::Device)
+                    .filter_map(|l| l.group.as_ref());
+                let open = devices.clone().any(|id| self.model.collapsed.contains(id));
+                for id in devices {
+                    if open {
+                        self.model.collapsed.remove(id);
+                    } else {
+                        self.model.collapsed.insert(id.clone());
+                    }
                 }
                 self.cursor = 0;
             }
@@ -196,11 +201,12 @@ impl Screen {
         if self.help {
             return [
                 " Rusty HWInfo   /   Keyboard",
-                " 1–4  Select view    Tab/←/→  Cycle",
-                " ↑↓ or k/j   Move    PgUp/PgDn   Page",
-                " Home/End    Jump to first/last row",
+                " 1 Electrical  2 Temperature  3 All",
+                " 4 Memory      5 CPU     6 Graphics",
+                " Tab/←/→  Cycle     ↑↓ or k/j  Move",
+                " PgUp/PgDn  Page    Home/End  Jump",
                 " Enter  Fold device   G  Fold/open all",
-                " R  Reset stats / refresh Modules",
+                " R  Reset stats / refresh Memory",
                 " S  Compact mode   ~  Estimate",
                 " Q  Quit     Any other key  Back",
             ]
@@ -209,7 +215,7 @@ impl Screen {
             .map(|(i, msg)| Line::new(*msg, if i == 0 { Current } else { Body }))
             .collect();
         }
-        let modules = self.model.view == View::Modules;
+        let memory = self.model.view == View::Memory;
         let table = Table::new(w);
         let mut frame = vec![];
         let status = if self.stale {
@@ -220,47 +226,34 @@ impl Screen {
             "WAIT"
         };
         if !self.compact {
-            let total: usize = self
-                .model
-                .snapshot
-                .groups
-                .iter()
-                .map(|g| g.sensors.len())
-                .sum();
-            let short = w < 56;
-            let heading = if modules {
+            let (total, groups) = self.model.view_counts();
+            let sensor = if total == 1 { "sensor" } else { "sensors" };
+            let heading = if memory && groups == 0 {
                 " Rusty HWInfo    MEMORY INVENTORY".to_owned()
             } else if self.model.snapshot.truncated {
                 format!(" Rusty HWInfo    {status} · truncated")
-            } else if short {
-                format!(" Rusty HWInfo    {status} · {total} sensors")
+            } else if memory {
+                format!(" Rusty HWInfo    MEMORY · DRAM {status}")
+            } else if w < 56 {
+                format!(" Rusty HWInfo    {status} · {total} {sensor}")
             } else {
-                format!(
-                    " Rusty HWInfo    {status}  ·  {total} sensors  ·  {} groups",
-                    self.model.snapshot.groups.len()
-                )
+                let group = if groups == 1 { "group" } else { "groups" };
+                format!(" Rusty HWInfo    {status}  ·  {total} {sensor}  ·  {groups} {group}")
             };
-            let caution = !modules && (self.stale || self.model.snapshot.truncated);
+            let caution = self.stale || self.model.snapshot.truncated;
             frame.push(Line::new(heading, if caution { Warning } else { Current }));
         }
         frame.push(display::tabs(self.model.view, w));
-        self.lines = if modules {
-            frame.push(Line::new(
-                if w < 48 {
-                    " Stored profiles · not live timings"
-                } else {
-                    " Firmware & stored profiles · not live timings"
-                },
-                Muted,
-            ));
-            self.inventory
-                .as_ref()
-                .map(|inv| display::modules(inv, w))
-                .unwrap_or_else(|| vec![Line::new("  Reading firmware and SPD…", Muted)])
-        } else {
-            frame.push(table.header());
-            table.rows(&self.model)
-        };
+        self.lines = table.rows(&self.model);
+        let sensor_lines = self.lines.len();
+        if memory {
+            if let Some(inv) = &self.inventory {
+                self.lines.extend(display::modules(inv, w));
+            } else {
+                self.lines
+                    .push(Line::new("  Reading memory inventory…", Muted));
+            }
+        }
         if self.lines.is_empty() {
             self.lines.push(Line::new(
                 if self.updated.is_none() {
@@ -273,12 +266,18 @@ impl Screen {
         }
         let count = self.lines.len();
         self.cursor = self.cursor.min(count - 1);
-        self.page = h - frame.len() - 2;
+        // One scroll range; pin the header appropriate for the first visible row.
+        self.page = h - frame.len() - 3;
         self.top = self
             .top
             .min(self.cursor)
             .min(count.saturating_sub(self.page))
             .max((self.cursor + 1).saturating_sub(self.page));
+        frame.push(if memory && self.top >= sensor_lines {
+            Line::new(" Controller · Firmware · Stored SPD", Muted)
+        } else {
+            table.header()
+        });
         for i in self.top..self.top + self.page {
             if let Some(row) = self.lines.get(i) {
                 let mut line = Line::new(&row.text, row.tone);
@@ -293,21 +292,21 @@ impl Screen {
             }
         }
         let detail = &self.lines[self.cursor].detail;
-        let (note, tone) = if self.stale && !modules {
+        let (note, tone) = if self.stale && (!memory || self.cursor < sensor_lines) {
             ("STALE · waiting for sensor update", Warning)
         } else if let Some((_, message)) = self.notice {
             (message, Current)
-        } else if detail.is_empty() && modules {
+        } else if detail.is_empty() && memory {
             ("SPD addresses are not slot numbers.", Muted)
         } else {
             (detail.as_str(), Muted)
         };
         frame.push(Line::new(format!(" {note}"), tone));
-        let action = if modules { "R Refresh" } else { "R Reset" };
+        let action = if memory { "R Refresh" } else { "R Reset" };
         let keys = if w >= 72 {
             format!(
                 "↑↓ Move  {}  {action}  S {}  ? Help  Q Quit",
-                if modules { "PgDn Page" } else { "Enter Fold" },
+                if memory { "PgDn Page" } else { "Enter Fold" },
                 if self.compact { "Expand" } else { "Compact" }
             )
         } else {
@@ -468,7 +467,189 @@ mod tests {
                 .any(|l| l.text.contains("Firmware module details unavailable"))
         );
         assert!(frame.iter().all(|l| !l.text.contains("LIVE")));
+        assert!(frame.iter().any(|l| l.text.contains("Active DDR4")));
+        assert!(frame.iter().all(|l| !l.text.contains("not live timings")));
         key(&mut s, KeyCode::Tab);
+        assert!(s.frame(79, 24)[1].text.contains("[5 CPU]"));
+    }
+
+    fn device(id: &str, kind: &'static str, rows: &[(&str, Kind)]) -> Group {
+        let mut group = Group::new(id, kind, id, "test device");
+        for &(label, metric) in rows {
+            group.sensors.push(Sensor::new(
+                label,
+                label,
+                metric,
+                Ok(38.),
+                "reading",
+                "test",
+            ));
+        }
+        group
+    }
+
+    #[test]
+    fn header_counts_only_sensors_in_the_selected_view_even_when_folded() {
+        use KeyCode::*;
+        use Kind::*;
+        let mut s = Screen::default();
+        s.model.update(Snapshot {
+            groups: vec![
+                device("cpu", "cpu", &[("Core", Temperature), ("Power", Power)]),
+                device("gpu", "gpu", &[("PPT", Power), ("Fan", Fan)]),
+                device("board", "board", &[("Case", Fan)]),
+            ],
+            truncated: false,
+        });
+        for (tab, counts) in [
+            ('1', "2 sensors  ·  2 groups"),
+            ('2', "1 sensor  ·  1 group"),
+            ('3', "5 sensors  ·  3 groups"),
+            ('5', "2 sensors  ·  1 group"),
+            ('6', "2 sensors  ·  1 group"),
+        ] {
+            key(&mut s, Char(tab));
+            let frame = s.frame(79, 20);
+            assert!(frame[0].text.ends_with(counts), "{}", frame[0].text);
+            key(&mut s, Enter);
+            assert!(s.frame(79, 20)[0].text.ends_with(counts));
+        }
+        key(&mut s, Char('2'));
+        assert!(s.frame(39, 9)[0].text.ends_with("1 sensor"));
+    }
+
+    #[test]
+    fn device_views_include_whole_groups_and_pair_cpu_cores() {
+        use KeyCode::*;
+        use Kind::*;
+        let mut s = Screen {
+            inventory: Some(Inventory::default()),
+            updated: Some(Instant::now()),
+            ..Screen::default()
+        };
+        let mut cpu = device(
+            "package",
+            "cpu",
+            &[
+                ("Core 1", Temperature),
+                ("Core clock", CpuClock),
+                ("Ring", CpuClock),
+            ],
+        );
+        cpu.sensors[1].core_temp_id = Some("Core 1".into());
+        s.model.update(Snapshot {
+            groups: vec![
+                cpu,
+                device("rapl", "cpu_power", &[("Package power", Power)]),
+                device(
+                    "gpu0",
+                    "gpu",
+                    &[
+                        ("GPU memory", Temperature),
+                        ("Fan", Fan),
+                        ("Graphics clock", Clock),
+                    ],
+                ),
+                device("gpu1", "gpu", &[("PPT", Power), ("Limit", Limit)]),
+                device(
+                    "memory:dram",
+                    "memory",
+                    &[("VDD", Voltage), ("DIMM", Temperature)],
+                ),
+                device("board", "board", &[("Chassis fan", Fan)]),
+            ],
+            truncated: false,
+        });
+        key(&mut s, Char('5'));
+        let frame = s.frame(79, 20);
+        assert!(frame[1].text.contains("[5 CPU]"));
+        assert_eq!(s.lines.len(), 5);
+        assert!(s.lines[1].text.contains("Core 1 · 38 MHz") && s.lines[1].text.contains("38.0 °C"));
+        assert!(s.lines[2].text.contains("Ring"));
+        assert!(s.lines[4].text.contains("Package power"));
+        key(&mut s, Right);
+        let frame = s.frame(79, 20);
+        assert!(frame[1].text.contains("[6 Graphics]"));
+        assert_eq!(s.lines.len(), 7);
+        assert!(
+            s.lines
+                .iter()
+                .all(|l| matches!(l.group.as_deref(), Some("gpu0" | "gpu1")))
+        );
+        key(&mut s, Tab);
         assert!(s.model.view == View::Electrical);
+        key(&mut s, BackTab);
+        assert!(s.frame(39, 9)[1].text.contains("[6 GPU]"));
+        key(&mut s, Left);
+        assert!(s.frame(39, 9)[1].text.contains("[5 CPU]"));
+        key(&mut s, Char('3'));
+        s.frame(39, 9);
+        assert!(s.lines.iter().any(|l| l.text.contains("Chassis fan")));
+        key(&mut s, Char('6'));
+        assert!(s.frame(79, 12)[1].text.contains("[6 Graphics]"));
+        key(&mut s, Char('?'));
+        let help = s.frame(39, 9);
+        assert!(help.len() <= 9 && help.iter().all(|l| l.text.width() <= 39));
+        assert!(
+            help.iter()
+                .any(|l| l.text.contains("4 Memory") && l.text.contains("6 Graphics"))
+        );
+    }
+
+    #[test]
+    fn memory_scrolls_from_live_dram_through_controller_firmware_and_spd_at_minimum_size() {
+        use KeyCode::*;
+        let mut s = Screen {
+            inventory: Some(Inventory::default()),
+            updated: Some(Instant::now()),
+            ..Screen::default()
+        };
+        s.model.update(Snapshot {
+            groups: vec![
+                device(
+                    "memory:dram",
+                    "memory",
+                    &[("VDD", Kind::Voltage), ("DIMM", Kind::Temperature)],
+                ),
+                device("gpu", "gpu", &[("GPU memory", Kind::Temperature)]),
+            ],
+            truncated: false,
+        });
+        key(&mut s, Char('4'));
+        let frame = s.frame(39, 9);
+        assert!(frame[1].text.contains("[4 Memory]"));
+        assert!(frame.iter().any(|l| l.text.contains("Current")));
+        assert!(
+            frame
+                .iter()
+                .any(|l| l.text.contains("VDD") && l.text.contains("38.000 V"))
+        );
+        assert!(
+            frame
+                .iter()
+                .any(|l| l.text.contains("DIMM") && l.text.contains("38.0 °C"))
+        );
+        assert!(s.lines.iter().all(|l| !l.text.contains("GPU memory")));
+        key(&mut s, PageDown);
+        let frame = s.frame(39, 9);
+        assert!(
+            frame
+                .iter()
+                .any(|l| l.text.starts_with('>') && l.text.contains("Active DDR4"))
+        );
+        key(&mut s, End);
+        let frame = s.frame(39, 9);
+        assert_eq!(s.cursor + 1, s.lines.len());
+        assert_eq!(s.top + s.page, s.lines.len());
+        assert!(frame.iter().any(|l| l.text.contains("Stored SPD")));
+        assert!(frame.iter().any(|l| l.text.contains("Firmware module")));
+        assert!(frame.iter().all(|l| !l.text.contains("Current")));
+        key(&mut s, PageUp);
+        key(&mut s, Home);
+        assert!(s.frame(39, 9).iter().any(|l| l.text.contains("VDD")));
+        key(&mut s, Enter);
+        s.frame(39, 9);
+        assert!(!s.lines.iter().any(|l| l.text.contains("VDD")));
+        assert!(s.lines.iter().any(|l| l.text.contains("Active DDR4")));
     }
 }

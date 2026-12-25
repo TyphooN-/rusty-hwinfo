@@ -164,37 +164,36 @@ fn natural(s: &str) -> String {
         .into_owned()
 }
 
+mod clocks;
 mod cpu;
 mod hwmon;
 pub mod memory;
 mod power;
+mod query;
+mod service;
 mod supply;
 pub struct Collector {
     cpu: String,
+    clocks: clocks::Platform,
     amd: std::collections::HashMap<String, String>,
     root: PathBuf,
     energy: std::collections::HashMap<PathBuf, power::Counter>,
 }
 impl Collector {
     pub fn system() -> Self {
-        use std::io::{BufRead, BufReader};
-        let cpu = File::open("/proc/cpuinfo")
-            .ok()
-            .and_then(|f| {
-                BufReader::new(f)
-                    .lines()
-                    .take(128)
-                    .map_while(Result::ok)
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        (k.trim() == "model name").then(|| clean(v))
-                    })
-            })
-            .unwrap_or_default();
+        Self::at(Path::new("/"))
+    }
+    fn at(system: &Path) -> Self {
+        let (cpu, clocks) = clocks::Platform::detect(system);
         Self {
-            root: PathBuf::from("/sys"),
+            root: system.join("sys"),
             cpu,
-            amd: hwmon::amd_names(),
+            clocks,
+            amd: if system == Path::new("/") {
+                hwmon::amd_names()
+            } else {
+                Default::default()
+            },
             energy: Default::default(),
         }
     }
@@ -205,6 +204,7 @@ impl Collector {
         power::add_totals(&mut groups);
         cpu::combine(self, &mut groups);
         let order = [
+            "system",
             "cpu_power",
             "cpu",
             "memory",

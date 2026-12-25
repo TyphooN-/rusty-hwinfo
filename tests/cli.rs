@@ -10,6 +10,7 @@ fn snapshot_is_structured_and_safe_for_pipes() {
     assert!(run.stdout.starts_with(b"{"), "expected a sensor snapshot");
     let data: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
     assert!(data["groups"].is_array());
+    assert!(data.get("controller").is_none());
     assert!(!run.stdout.contains(&27));
 }
 
@@ -23,6 +24,85 @@ fn memory_is_a_separate_inventory() {
     let doc: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
     assert!(doc["modules"].is_array() && doc["spd"].is_array());
     assert!(!doc.to_string().contains("SERIAL_NUMBER"));
+    let c = &doc["controller"];
+    assert!(c["sets"].is_array());
+    assert!(c["undecoded"].is_u64());
+    assert!(c.get("grade").is_some() && c.get("scrambling").is_some());
+    assert!(matches!(
+        c["status"].as_str(),
+        Some("" | "unsupported" | "undecoded" | "sampler_unavailable")
+    ));
+    assert!(!c.to_string().contains("registers"));
+    assert!(!c.to_string().contains("seed"));
+}
+#[test]
+fn modules_describe_active_and_stored_timings_separately() {
+    let run = Command::new(env!("CARGO_BIN_EXE_rusty-hwinfo"))
+        .args(["--modules", "--once"])
+        .output()
+        .unwrap();
+    assert!(run.status.success() && run.stderr.is_empty());
+    let text = String::from_utf8(run.stdout).unwrap();
+    assert!(text.contains("Active DDR4") && text.contains("Stored SPD"));
+    assert!(!text.contains("not live timings"));
+}
+fn cli(args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_rusty-hwinfo"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "args: {args:?}"
+    );
+    assert!(!out.stdout.contains(&27));
+    String::from_utf8(out.stdout).unwrap()
+}
+#[test]
+fn memory_alias_preserves_the_flat_inventory_document() {
+    let data: serde_json::Value = serde_json::from_str(&cli(&["--memory", "--json"])).unwrap();
+    assert!(data.get("groups").is_none());
+    for field in ["modules", "firmware", "spd", "spdUnreadable", "controller"] {
+        assert!(data.get(field).is_some());
+    }
+    let text = cli(&["--memory", "--once"]);
+    assert!(text.contains("Active DDR4") && text.contains("Stored SPD"));
+}
+#[test]
+fn device_reports_and_help_use_six_views() {
+    let help = cli(&["--help"]);
+    for key in [
+        "4 Memory",
+        "5 CPU",
+        "6 Graphics",
+        "--modules",
+        "--memory",
+        "--cpu",
+        "--graphics",
+    ] {
+        assert!(help.contains(key), "missing {key}");
+    }
+    for (arg, title, kinds) in [
+        ("--cpu", "CPU", &["cpu", "cpu_power"][..]),
+        ("--graphics", "Graphics", &["gpu"][..]),
+    ] {
+        let text = cli(&[arg]);
+        assert!(text.starts_with(&format!("Rusty HWInfo · {title}")));
+        let data: serde_json::Value = serde_json::from_str(&cli(&[arg, "--json"])).unwrap();
+        assert!(data["truncated"].is_boolean());
+        assert!(
+            data["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|g| kinds.contains(&g["kind"].as_str().unwrap()))
+        );
+    }
+    let conflict = Command::new(env!("CARGO_BIN_EXE_rusty-hwinfo"))
+        .args(["--cpu", "--graphics"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
 }
 #[test]
 fn bad_option_is_an_error_not_a_snapshot() {

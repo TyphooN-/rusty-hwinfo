@@ -7,13 +7,17 @@ pub enum View {
     Electrical,
     Temperature,
     All,
-    Modules,
+    Memory,
+    Cpu,
+    Graphics,
 }
-pub const TABS: [View; 4] = [
+pub const TABS: [View; 6] = [
     View::Electrical,
     View::Temperature,
     View::All,
-    View::Modules,
+    View::Memory,
+    View::Cpu,
+    View::Graphics,
 ];
 #[derive(Default)]
 pub struct Model {
@@ -56,6 +60,24 @@ impl Stats {
     }
 }
 impl View {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Electrical => "Electrical",
+            Self::Temperature => "Temperature",
+            Self::All => "All sensors",
+            Self::Memory => "Memory",
+            Self::Cpu => "CPU",
+            Self::Graphics => "Graphics",
+        }
+    }
+    pub fn matches_group(self, g: &Group) -> bool {
+        match self {
+            Self::Cpu => matches!(g.kind, "cpu" | "cpu_power"),
+            Self::Graphics => g.kind == "gpu",
+            Self::Memory => g.kind == "memory",
+            _ => true,
+        }
+    }
     fn includes(self, r: &Sensor) -> bool {
         use Kind::*;
         match self {
@@ -63,8 +85,7 @@ impl View {
                 matches!(r.kind, Power | Limit | Voltage | Vid | Current | CpuClock)
             }
             Self::Temperature => r.kind == Temperature,
-            Self::All => true,
-            Self::Modules => false,
+            Self::All | Self::Memory | Self::Cpu | Self::Graphics => true,
         }
     }
 }
@@ -112,11 +133,24 @@ impl Model {
     pub fn stats(&self, g: &Group, r: &Sensor) -> Option<&Stats> {
         self.history.get(&(g.id.clone(), r.id.clone()))
     }
+    pub fn groups(&self) -> impl Iterator<Item = &Group> {
+        self.snapshot
+            .groups
+            .iter()
+            .filter(|g| self.view.matches_group(g))
+    }
+    // Count measurements before folding devices or pairing two readings on one row.
+    pub fn view_counts(&self) -> (usize, usize) {
+        self.groups()
+            .map(|g| g.sensors.iter().filter(|s| self.view.includes(s)).count())
+            .filter(|&count| count > 0)
+            .fold((0, 0), |(total, groups), count| (total + count, groups + 1))
+    }
     pub fn rows(&self) -> Vec<Row<'_>> {
         let mut rows = vec![];
-        for g in &self.snapshot.groups {
+        for g in self.groups() {
             let mut pairs = HashMap::new();
-            if self.view == View::All {
+            if matches!(self.view, View::All | View::Cpu) {
                 for clock in &g.sensors {
                     if let Some(id) = clock.core_temp_id.as_deref()
                         && g.sensors
@@ -199,7 +233,7 @@ mod tests {
     fn history_is_shared_and_deduplicates_sampler_stamps() {
         let mut m = Model::default();
         m.update(sample(50., 1));
-        m.view = View::Modules;
+        m.view = View::Memory;
         m.update(sample(50., 1));
         m.update(sample(70., 2));
         let g = &m.snapshot.groups[0];
@@ -215,7 +249,7 @@ mod tests {
         assert!(m.history.is_empty());
     }
     #[test]
-    fn clocks_pair_only_in_all_and_unmatched_clocks_survive() {
+    fn clocks_pair_in_all_and_cpu_and_unmatched_clocks_survive() {
         let mut m = Model::default();
         m.update(sample(50., 1));
         assert_eq!(m.rows().len(), 5);
@@ -224,9 +258,11 @@ mod tests {
             m.rows().as_slice(),
             [Row::Group(_, 1), Row::Sensor(_, _, None)]
         ));
-        m.view = View::All;
-        assert_eq!(m.rows().len(), 5);
-        assert!(matches!(m.rows()[2], Row::Sensor(_, _, Some(_))));
+        for view in [View::All, View::Cpu] {
+            m.view = view;
+            assert_eq!(m.rows().len(), 5);
+            assert!(matches!(m.rows()[2], Row::Sensor(_, _, Some(_))));
+        }
         m.collapsed.insert("pkg".into());
         assert_eq!(m.rows().len(), 1);
     }

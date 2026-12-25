@@ -35,6 +35,7 @@ pub fn value(r: &Sensor, n: Option<f64>) -> String {
         Kind::Current => format!("{v:.3} A"),
         Kind::Temperature => format!("{v:.1} °C"),
         Kind::Fan => format!("{v:.0} RPM"),
+        Kind::CpuClock if r.method == "bus_clock" => format!("{v:.2} MHz"),
         Kind::CpuClock | Kind::Clock => format!("{v:.0} MHz"),
         Kind::Percent => format!("{v:.0} %"),
     }
@@ -53,6 +54,8 @@ fn hint(r: &Sensor) -> String {
         "estimated" => "estimated V × A",
         "hwinfo_profile" => "HWiNFO estimate",
         "rapl_service" => "RAPL service average",
+        "bus_clock" => "TSC-derived base",
+        "ring_clock" => "uncore ratio",
         "scaling_clock" => "scaling frequency",
         _ => "driver reading",
     }
@@ -254,6 +257,82 @@ fn wrap(lines: &mut Vec<Line>, text: &str, width: usize) {
         lines.push(Line::new(format!("    {part}"), Tone::Body));
     }
 }
+fn active_timings(lines: &mut Vec<Line>, inv: &Inventory, width: usize) {
+    let controller = &inv.controller;
+    let message = match controller.status {
+        "unsupported" => "unsupported controller",
+        "sampler_unavailable" => "sampler unavailable",
+        "undecoded" => "no decoded channels",
+        _ => "CL-tRCD-tRP-tRAS",
+    };
+    let tone = if controller.status.is_empty() {
+        Tone::Current
+    } else {
+        Tone::Muted
+    };
+    let mut heading = Line::new(format!("  Active DDR4 · {message}"), tone);
+    heading.detail = "Controller snapshot · R to refresh".into();
+    lines.push(heading);
+    if matches!(controller.status, "unsupported" | "sampler_unavailable") {
+        return;
+    }
+    let state = match controller.scrambling {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "unknown",
+    };
+    let mut status = vec![format!("Scrambling {state}")];
+    if let Some(grade) = controller.grade {
+        status.push(format!("DDR4-{grade} minima"));
+    }
+    if controller.undecoded > 0 {
+        status.push(format!("Undecoded: {}", controller.undecoded));
+    }
+    let first = lines.len();
+    wrap(lines, &status.join(" · "), width);
+    for set in &controller.sets {
+        let primary = set
+            .cycles()
+            .take(4)
+            .map(|(_, n)| n.to_string())
+            .collect::<Vec<_>>()
+            .join("-");
+        let chips = format!("MR0 tWR={} tRTP={}", set.chips["tWR"], set.chips["tRTP"]);
+        let title = format!(
+            "Channels {} · {primary} · CR={}T · {chips}",
+            set.channels.join(", "),
+            set.timings["CR"]
+        );
+        let start = lines.len();
+        wrap(lines, &title, width);
+        for line in &mut lines[start..] {
+            line.tone = Tone::Device;
+        }
+        let cycles = set
+            .cycles()
+            .skip(5)
+            .map(|(name, n)| format!("{name}={n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        wrap(lines, &format!("Cycles: {cycles}"), width);
+        if !set.below.is_empty() {
+            let fast = set
+                .cycles()
+                .filter_map(|(name, n)| set.below.get(name).map(|min| format!("{name}={n}/{min}")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let start = lines.len();
+            wrap(lines, &format!("Below minimum (actual/min): {fast}"), width);
+            for line in &mut lines[start..] {
+                line.tone = Tone::Warning;
+            }
+        }
+    }
+    for line in &mut lines[first..] {
+        line.detail = "Active timings in cycles · MR0: values programmed into the chips".into();
+    }
+}
+
 pub fn modules(inv: &Inventory, width: usize) -> Vec<Line> {
     let mut lines = vec![];
     if inv.modules.is_empty() {
@@ -273,6 +352,7 @@ pub fn modules(inv: &Inventory, width: usize) -> Vec<Line> {
             Tone::Current,
         ));
     }
+    active_timings(&mut lines, inv, width);
     for m in &inv.modules {
         let ranks = m.ranks.map(|n| format!("{n}R")).unwrap_or_default();
         let header = fields(&[
@@ -346,8 +426,16 @@ pub fn modules(inv: &Inventory, width: usize) -> Vec<Line> {
     lines
 }
 pub fn plain(model: &Model) -> String {
-    let mut report = "Rusty HWInfo · All sensors\n".to_owned();
-    for g in &model.snapshot.groups {
+    let mut report = format!("Rusty HWInfo · {}\n", model.view.title());
+    let mut groups = model.groups().peekable();
+    if groups.peek().is_none() {
+        report.push_str(match model.view {
+            View::All => "No sensors exposed by the kernel.\n",
+            View::Memory => "No DRAM sensors available.\n",
+            _ => "No sensors available in this view.\n",
+        });
+    }
+    for g in groups {
         report.push_str(&format!("\n{}  [{}]\n", g.label, g.detail));
         for s in &g.sensors {
             report.push_str(&format!(
@@ -359,9 +447,6 @@ pub fn plain(model: &Model) -> String {
             ));
         }
     }
-    if model.snapshot.groups.is_empty() {
-        report.push_str("No sensors exposed by the kernel.\n");
-    }
     if model.snapshot.truncated {
         report.push_str("Sensor list truncated.\n");
     }
@@ -369,20 +454,27 @@ pub fn plain(model: &Model) -> String {
 }
 pub fn tabs(view: View, width: usize) -> Line {
     let mut line = Line::new("", Tone::Body);
-    let titles = if width >= 52 {
-        ["1 Electrical", "2 Temperature", "3 All", "4 Modules"]
-    } else {
-        ["1 Elec", "2 Temp", "3 All", "4 RAM"]
-    };
-    for (title, v) in titles.into_iter().zip(crate::model::TABS) {
+    for (index, v) in crate::model::TABS.into_iter().enumerate() {
+        let title = match v {
+            View::Electrical if width < 42 => "El.",
+            View::Temperature if width < 42 => "°C",
+            View::Graphics if width < 47 => "GPU",
+            View::Electrical if width < 60 => "Elec",
+            View::Temperature if width < 60 => "Temp",
+            View::All if width < 68 => "All",
+            _ => v.title(),
+        };
+        if index > 0 {
+            line.text.push_str(if width >= 73 { "  " } else { " " });
+        }
         let start = line.text.len();
+        let key = index + 1;
         if v == view {
-            line.text.push_str(&format!("[{title}]"));
+            line.text.push_str(&format!("[{key} {title}]"));
             line.accent = Some((start..line.text.len(), Tone::Active));
         } else {
-            line.text.push_str(&format!(" {title} "));
+            line.text.push_str(&format!("{key} {title}"));
         }
-        line.text.push(' ');
     }
     line
 }
@@ -394,10 +486,25 @@ mod tests {
     fn clipping_preserves_graphemes_and_columns() {
         assert_eq!(clip("电压 A", 3), "电…");
         assert_eq!(clip("e\u{301}bcde", 2), "e\u{301}…");
-        for w in 40..150 {
+        for w in 39..150 {
             let table = Table::new(w);
             assert!(table.header().text.width() <= w);
-            assert!(tabs(View::Temperature, w).text.width() <= w);
+            for (i, v) in crate::model::TABS.into_iter().enumerate() {
+                let line = tabs(v, w);
+                assert!(line.text.width() <= w, "width {w}: {}", line.text);
+                assert!(
+                    line.text.contains("4 Memory")
+                        && line.text.contains("5 CPU")
+                        && line.text.contains("6 G")
+                );
+                let (selected, _) = line.accent.unwrap();
+                assert!(line.text[selected].starts_with(&format!("[{} ", i + 1)));
+                if w >= 79 {
+                    assert!(
+                        line.text.contains("3 All sensors") && line.text.contains("6 Graphics")
+                    );
+                }
+            }
         }
     }
     #[test]
@@ -421,13 +528,50 @@ mod tests {
                 truncated: false,
             });
         }
-        for view in [View::Electrical, View::All] {
+        for view in [View::Electrical, View::All, View::Cpu] {
             model.view = view;
             let rows = Table::new(80).rows(&model);
             let cells = rows[1].text.split_whitespace().collect::<Vec<_>>();
             assert_eq!(cells.join(" "), "Package power 52.4 W 50.0 W 52.4 W 51.2 W");
         }
         assert!(plain(&model).contains("Package power: 52.4 W  (RAPL service average,"));
+    }
+    #[test]
+    fn package_clocks_show_bclk_precision_and_sources() {
+        use crate::sensors::{Group, Snapshot};
+        let mut model = Model::default();
+        let mut g = Group::new("cpu", "cpu", "CPU", "");
+        g.sensors.push(Sensor::new(
+            "clock:base",
+            "Base clock",
+            Kind::CpuClock,
+            Ok(104.09375),
+            "bus_clock",
+            "TSC ÷ 22",
+        ));
+        g.sensors.push(Sensor::new(
+            "clock:ring:0:0",
+            "Ring clock",
+            Kind::CpuClock,
+            Ok(27.0 * 104.09375),
+            "ring_clock",
+            "intel_uncore_frequency/package_00_die_00 × base clock",
+        ));
+        model.update(Snapshot {
+            groups: vec![g],
+            truncated: false,
+        });
+        for view in [View::Electrical, View::All, View::Cpu] {
+            model.view = view;
+            let rows = Table::new(79).rows(&model);
+            assert_eq!(rows[1].text.matches("104.09 MHz").count(), 4);
+            assert!(rows[1].detail.contains("TSC ÷ 22"));
+            assert!(rows[2].text.contains("2811 MHz"));
+            assert!(!rows[2].detail.contains("driver reading"));
+        }
+        let report = plain(&model);
+        assert!(report.contains("Base clock: 104.09 MHz"));
+        assert!(report.contains("Ring clock: 2811 MHz"));
     }
     #[test]
     fn missing_not_zero_and_estimates_explained() {

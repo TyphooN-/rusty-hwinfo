@@ -1,9 +1,11 @@
 //! On-demand inventory, separate from telemetry. Never infer a slot from a bus address.
 use super::*;
-use rustix::fs::{OFlags, fcntl_setfl};
+use rustix::fs::OFlags;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+#[cfg(test)]
+mod active_tests;
+mod controller;
 mod spd;
 
 #[derive(Default, Serialize)]
@@ -13,6 +15,7 @@ pub struct Inventory {
     pub modules: Vec<Module>,
     pub spd: Vec<Spd>,
     pub spd_unreadable: usize,
+    pub controller: controller::Controller,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,49 +53,6 @@ pub struct Profile {
     pub mv: u32,
 }
 
-fn properties() -> Option<String> {
-    let mut child = Command::new("/usr/bin/udevadm")
-        .args(["info", "--query=property", "--path=/sys/class/dmi/id"])
-        .env_clear()
-        .env("PATH", "/usr/bin")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let result = (|| {
-        let mut pipe = child.stdout.take()?;
-        fcntl_setfl(&pipe, OFlags::NONBLOCK).ok()?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut data = Vec::new();
-        let mut buf = [0; 4096];
-        while data.len() <= 65536 && Instant::now() < deadline {
-            match pipe.read(&mut buf) {
-                Ok(0) => {
-                    if let Some(status) = child.try_wait().ok()? {
-                        return status
-                            .success()
-                            .then(|| String::from_utf8_lossy(&data).into_owned());
-                    }
-                }
-                Ok(n) => {
-                    data.extend_from_slice(&buf[..n]);
-                    continue;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                _ => return None,
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        None
-    })();
-    if result.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
-}
 fn label(value: &str) -> String {
     let s = clean(value);
     match s.to_ascii_lowercase().as_str() {
@@ -236,8 +196,13 @@ fn read_profiles(inv: &mut Inventory, root: &Path) {
     }
 }
 pub fn inventory() -> Inventory {
-    let mut inv = firmware(&properties().unwrap_or_default());
-    read_profiles(&mut inv, Path::new("/sys"));
+    let properties = query::Query::Firmware.output().unwrap_or_default();
+    inventory_at(Path::new("/"), &properties)
+}
+fn inventory_at(system: &Path, properties: &str) -> Inventory {
+    let mut inv = firmware(properties);
+    read_profiles(&mut inv, &system.join("sys"));
+    inv.controller = controller::collect(system, &inv.modules);
     inv
 }
 

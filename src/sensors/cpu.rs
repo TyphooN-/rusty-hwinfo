@@ -1,7 +1,7 @@
 //! CPUFreq policies describe logical CPUs; combine siblings only with complete identities.
 use super::*;
 use std::collections::{BTreeSet, HashMap};
-type Core = (u32, u32, u32); // socket, die, core
+pub(super) type Core = (u32, u32, u32); // socket, die, core
 
 fn cpus(s: &str) -> Option<BTreeSet<u32>> {
     let mut ids = BTreeSet::new();
@@ -216,7 +216,8 @@ pub(super) fn combine(c: &Collector, groups: &mut Vec<Group>) {
         }
         groups[i].sensors.extend(rails);
     }
-    let frequencies = clocks(&c.root, &topology, one_die, &thermal);
+    let mut frequencies = c.clocks.read(&c.root, &topology);
+    frequencies.extend(clocks(&c.root, &topology, one_die, &thermal));
     if !frequencies.is_empty() {
         if let Some(i) = combined {
             groups[i].sensors.extend(frequencies);

@@ -219,6 +219,12 @@ impl Pmbus {
     }
 }
 
+pub(super) fn ms7883(dmi: &Path, vendor: &str, model: &str) -> bool {
+    vendor == "MSI"
+        && model == "X99A GODLIKE GAMING (MS-7883)"
+        && text(dmi.join("board_version")) == "1.0"
+}
+
 pub(super) fn collect(c: &Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> {
     let root = &c.root;
     let chips: BTreeMap<_, _> = entries(root.join("class/hwmon"))
@@ -233,10 +239,8 @@ pub(super) fn collect(c: &Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> 
     let dmi = root.join("class/dmi/id");
     let (vendor, model) = (text(dmi.join("board_vendor")), text(dmi.join("board_name")));
     let board = clean(&format!("{vendor} {model}"));
-    let msi = vendor == "MSI"
-        && model == "X99A GODLIKE GAMING (MS-7883)"
-        && text(dmi.join("board_version")) == "1.0"
-        && chips.values().filter(|v| *v == "nct6792").count() == 1;
+    let msi =
+        ms7883(&dmi, &vendor, &model) && chips.values().filter(|v| *v == "nct6792").count() == 1;
     let mut groups = vec![];
     let mut memory = Group::new("memory:dram", "memory", "Memory / DIMMs", "System DRAM");
     let mut used = HashSet::new();

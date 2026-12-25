@@ -1,10 +1,7 @@
 //! Powercap domains can overlap: keep each domain and its limits independent.
 use super::*;
-use rustix::fs::{Mode, OFlags, open, openat};
-use rustix::time::{ClockId, clock_gettime};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::time::Instant;
 
 #[derive(Deserialize)]
@@ -29,22 +26,9 @@ fn rapl() -> &'static regex::Regex {
 }
 
 fn parse(data: &[u8], now: u64) -> Option<Record> {
-    if data.len() > 16384 || !data.is_ascii() {
-        return None;
-    }
-    // Derived struct deserializers also accept positional arrays. Require named
-    // objects, then deserialize the original bytes to reject duplicate keys.
-    let shape: serde_json::Value = serde_json::from_slice(data).ok()?;
-    if !shape
-        .get("zones")?
-        .as_array()?
-        .iter()
-        .all(serde_json::Value::is_object)
-    {
-        return None;
-    }
-    let record: Record = serde_json::from_slice(data).ok()?;
-    if record.version != 1 || now.checked_sub(record.sampled_ms)? > 8000 || record.zones.len() > 32
+    let record: Record = service::parse(data, &["zones"])?;
+    if !service::fresh(record.version, record.sampled_ms, now, service::SENSOR_AGE)
+        || record.zones.len() > 32
     {
         return None;
     }
@@ -62,31 +46,8 @@ fn parse(data: &[u8], now: u64) -> Option<Record> {
     Some(record)
 }
 fn cache() -> Option<Record> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let dir = File::from(
-        open(
-            "/run/omarchy-hwinfo",
-            flags | OFlags::DIRECTORY,
-            Mode::empty(),
-        )
-        .ok()?,
-    );
-    let d = dir.metadata().ok()?;
-    if d.mode() & 0o022 != 0 {
-        return None;
-    }
-    let file = File::from(openat(&dir, "power.json", flags, Mode::empty()).ok()?);
-    let f = file.metadata().ok()?;
-    if !f.is_file() || f.uid() != d.uid() || f.mode() & 0o022 != 0 || f.len() > 16384 {
-        return None;
-    }
-    let mut data = Vec::new();
-    file.take(16385).read_to_end(&mut data).ok()?;
-    let now = clock_gettime(ClockId::Boottime);
-    parse(
-        &data,
-        now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000,
-    )
+    let data = service::read(Path::new("/"), "power.json")?;
+    parse(&data, service::now_ms())
 }
 
 pub(super) struct Counter {
@@ -155,7 +116,16 @@ pub(super) fn collect(root: &Path, previous: &mut HashMap<PathBuf, Counter>) -> 
         if raw.is_empty() {
             continue;
         }
-        let key = zone.split(':').take(2).collect::<Vec<_>>().join(":");
+        // Powercap nests non-CPU devices under the package that reports them.
+        let (kind, key) = match raw.as_str() {
+            "dram" => ("memory", zone.to_owned()),
+            "gpu" => ("gpu", zone.to_owned()),
+            "psys" => ("system", zone.to_owned()),
+            _ => (
+                "cpu_power",
+                zone.split(':').take(2).collect::<Vec<_>>().join(":"),
+            ),
+        };
         let pkg = package().captures(&raw);
         let domain = match raw.as_str() {
             _ if pkg.is_some() => "Package",
@@ -178,8 +148,8 @@ pub(super) fn collect(root: &Path, previous: &mut HashMap<PathBuf, Counter>) -> 
             };
             Group::new(
                 format!("powercap:{key}"),
-                "cpu_power",
-                &title,
+                kind,
+                if kind == "cpu_power" { &title } else { domain },
                 &format!("powercap · {key}"),
             )
         });
@@ -279,7 +249,7 @@ pub(super) fn collect(root: &Path, previous: &mut HashMap<PathBuf, Counter>) -> 
 
 // Select one primary channel per device before CPU topology merges or display limits.
 // Keep aliases for inspection, but never sum them or nested RAPL domains.
-pub(super) fn add_totals(groups: &mut [Group]) {
+pub(super) fn add_totals(groups: &mut Vec<Group>) {
     use std::collections::BTreeMap;
     #[derive(Clone, Copy)]
     struct Input<'a> {
@@ -302,7 +272,7 @@ pub(super) fn add_totals(groups: &mut [Group]) {
                 "gpu" if matches!(row.id.as_str(), "power1_input" | "power1_average") => {
                     (&mut gpus, g.id.split(":hwmon").next().unwrap_or_default())
                 }
-                "cpu_power" => {
+                "cpu_power" | "system" => {
                     let Some(zone) = g.id.strip_prefix("powercap:") else {
                         continue;
                     };
@@ -311,7 +281,7 @@ pub(super) fn add_totals(groups: &mut [Group]) {
                     }
                     if re!(r"^CPU package [0-9]+$").is_match(&g.label) {
                         (&mut packages, g.label.as_str())
-                    } else if g.label == "Power domains · psys" {
+                    } else if g.kind == "system" {
                         (&mut platform, "psys")
                     } else {
                         continue;
@@ -366,14 +336,12 @@ pub(super) fn add_totals(groups: &mut [Group]) {
         let row = &mut groups[i].sensors[j];
         row.label = title.to_owned();
         row.source = format!("Platform (PSys) · {}", row.source);
-    } else if let Some(first) = packages.values().next()
-        && gpu_row.is_some()
-    {
+    } else if !packages.is_empty() && gpu_row.is_some() {
         let cpu: Reading = packages.values().map(|v| v.value).sum();
         let source = format!("CPU × {} + GPU × {}", packages.len(), gpus.len());
         let estimate = cpu.and_then(|c| gpu.map(|v| c + v));
-        let i = first.group;
-        groups[i].sensors.push(Sensor::new(
+        let mut system = Group::new("system:power", "system", "System", "CPU + GPU");
+        system.sensors.push(Sensor::new(
             "total/system",
             title,
             Kind::Power,
@@ -381,6 +349,7 @@ pub(super) fn add_totals(groups: &mut [Group]) {
             "package_gpu",
             &source,
         ));
+        groups.push(system);
     }
     if let Some((i, row)) = gpu_row {
         groups[i].sensors.push(row);

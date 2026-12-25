@@ -2,13 +2,15 @@ use super::*;
 use std::os::unix::fs::symlink;
 use tempfile::TempDir;
 
+mod clocks;
+
 struct Tree(TempDir);
 impl Tree {
     fn new() -> Self {
         Self(tempfile::tempdir().unwrap())
     }
     fn dir(&self, p: &str) -> PathBuf {
-        let dir = self.0.path().join(p);
+        let dir = self.0.path().join("sys").join(p);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -20,14 +22,12 @@ impl Tree {
         dir
     }
     fn link(&self, p: &str, target: &Path) {
-        let dest = self.0.path().join(p);
+        let dest = self.0.path().join("sys").join(p);
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         symlink(target, dest).unwrap();
     }
     fn read(&self) -> Vec<Group> {
-        let mut c = Collector::system();
-        c.root = self.0.path().to_owned();
-        c.snapshot().groups
+        Collector::at(self.0.path()).snapshot().groups
     }
 }
 fn find<'a>(g: &'a Group, label: &str) -> &'a Sensor {
@@ -227,8 +227,15 @@ fn power_totals_exclude_aliases_limits_subdomains_and_extra_rails() {
         t.link(&format!("class/hwmon/hwmon{index}"), &chip);
     }
     let check = |gpu, system, method| {
-        let mut totals: Vec<_> = t
-            .read()
+        let groups = t.read();
+        for g in &groups {
+            for r in &g.sensors {
+                if r.label == "Total System Power Draw" {
+                    assert_eq!(g.kind, "system");
+                }
+            }
+        }
+        let mut totals: Vec<_> = groups
             .into_iter()
             .flat_map(|g| g.sensors)
             .filter(|r| r.label.starts_with("Total "))
@@ -285,12 +292,27 @@ fn powercap_deduplicates_domains_and_prefers_direct_draw() {
     );
     t.link("class/powercap/intel-rapl:0:a", &d);
     t.link("class/powercap/alias", &z);
+    t.put(
+        "class/powercap/intel-rapl:0:b",
+        &[
+            ("name", "gpu"),
+            ("power_uw", "4000000"),
+            ("constraint_0_power_limit_uw", "6000000"),
+        ],
+    );
     let g = t.read();
-    assert_eq!(g.len(), 1);
-    assert_eq!(g[0].sensors.len(), 3);
+    assert_eq!(g.len(), 3);
+    assert_eq!(g[0].kind, "cpu_power");
+    assert_eq!(g[0].sensors.len(), 2);
     assert_eq!(find(&g[0], "Package power").value, Some(45.0));
     assert_eq!(find(&g[0], "Package long_term limit").kind, Kind::Limit);
-    assert_eq!(find(&g[0], "DRAM domain power").status, "warming");
+    assert_eq!(g[1].kind, "memory");
+    assert_eq!(g[1].sensors.len(), 1);
+    assert_eq!(find(&g[1], "DRAM domain power").status, "warming");
+    assert_eq!(g[2].kind, "gpu");
+    assert_eq!(g[2].sensors.len(), 2); // An integrated domain is not another board power input.
+    assert_eq!(find(&g[2], "Integrated GPU domain power").value, Some(4.0));
+    assert_eq!(g[2].sensors[1].kind, Kind::Limit);
 }
 
 #[test]

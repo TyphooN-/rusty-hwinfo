@@ -28,12 +28,14 @@ first. Set `NO_COLOR=1` for monochrome output.
 | --- | --- |
 | `1` | **Electrical** — watts, voltages, current, VID requests, power limits and CPU frequencies |
 | `2` | **Temperature** — thermal sensors only |
-| `3` | **All** — all readings, including fans, GPU clocks and charge level. Matched physical core clocks appear beside their temperatures. |
-| `4` | **Modules** — firmware inventory and readable stored SPD profiles |
+| `3` | **All sensors** — every device, including boards, drives, batteries and power supplies. Matched physical core clocks appear beside their temperatures. |
+| `4` | **Memory** — live DRAM sensors, active DDR4 controller timings where supported, firmware inventory and stored SPD profiles in one scrollable view |
+| `5` | **CPU** — all CPU and CPU power groups, with the same core clock and temperature pairing as All sensors |
+| `6` | **Graphics** — every GPU group, including GPU memory, clocks, fans, temperatures, power and limits |
 
 - `Tab` / `Shift+Tab` or `←` / `→` cycle views. `↑` / `↓` or `k` / `j` select a row. Use `PgUp`, `PgDn`, `Home` and `End` to jump.
-- `Enter` folds or opens the selected device. `G` folds all devices or reopens them. `S` toggles compact mode.
-- `R` restarts statistics from the current sample. In Modules it refreshes the inventory instead.
+- `Enter` folds or opens the selected device. `G` folds or reopens devices in this view. `S` toggles compact mode.
+- `R` restarts statistics from the current sample. In Memory it refreshes the controller, firmware and SPD snapshot instead. Live DRAM readings continue to update independently.
 - `?` shows keyboard help. `Q` or `Ctrl+C` quits. `Esc` closes help or exits the monitor.
 
 Sampling continues about every 1.5 seconds while you change views. Select a row
@@ -46,10 +48,19 @@ source, method or scope starts a new history.
 
 ```sh
 rusty-hwinfo --once             # all sensor rows, plain text
-rusty-hwinfo --modules --once   # memory inventory, plain text
+rusty-hwinfo --memory --once    # DRAM readings and memory inventory
+rusty-hwinfo --cpu --once       # CPU and power domains
+rusty-hwinfo --graphics --json  # GPU groups only
 rusty-hwinfo --json             # one sensor snapshot
-rusty-hwinfo --modules --json   # one inventory snapshot
+rusty-hwinfo --modules --json   # inventory only, same as --memory --json
 ```
+
+`--memory` (alias `--modules`), `--cpu` and `--graphics` select a starting
+view in the TUI or scope a report. In JSON, both Memory spellings preserve
+the flat inventory format. For live DRAM values use groups with `kind` set to
+`memory` in `--json`. DRAM and integrated GPU power domains stay with Memory
+and Graphics even when Linux nests them under a CPU package. System power
+has its own `system` group in Electrical, All sensors and the full snapshot.
 
 With no terminal on stdin or stdout, or with `TERM=dumb`, plain text is the
 default. `--json` emits one JSON object and exits. Sensor output has `groups`
@@ -57,9 +68,24 @@ and `truncated`. Each group contains `sensors` with a `label`, `kind`, `value`,
 `source`, `method` and `status`. A missing value is `null`. Units by kind:
 `power` and `limit` in W, `voltage` and `vid` in V, `current` in A, `temperature`
 in °C, `clock` and `cpu_clock` in MHz, `fan` in RPM and `percent` in %.
-Inventory output has `firmware`, `modules`, `spd` and `spdUnreadable`.
+Inventory output has `firmware`, `modules`, `spd`, `spdUnreadable` and
+`controller`. These are the fields inside the Omarchy collector's `memory`
+object; Rust returns them directly, without a wrapper. `controller` contains:
+
+- `status`: `""` for decoded timings, `unsupported` for other controllers,
+  `sampler_unavailable` for no usable source, or `undecoded` if no channel
+  could be decoded. `undecoded` is the count of inconsistent channels, even
+  when other channels decoded successfully.
+- `grade`: the DDR4 speed grade used for checks, or `null`. `scrambling` is
+  `true`, `false` or `null` (unknown, mixed or incomplete state).
+- `sets`: each entry groups `channels` with identical `timings` (34 cycle
+  counts), `chips` (the MR0 values for `tWR` and `tRTP`) and `below` (only
+  timings below the minimum, mapped to the required cycles). For example,
+  `timings.tRRD = 4` and `below.tRRD = 5` display as `tRRD=4/5`.
+
 Reports can contain device names, part numbers and bus locations. Check them
-before sharing. The program does not export DIMM serial numbers.
+before sharing. The program does not export DIMM serial numbers, register
+contents or kernel messages. It never reads the scrambler seed.
 
 ## What the numbers mean
 
@@ -82,13 +108,21 @@ before sharing. The program does not export DIMM serial numbers.
   SMT siblings share a physical-core row when topology is available. Policies
   spanning cores are marked shared. Unknown mappings stay separate rather than
   attaching a frequency to the wrong temperature or socket.
+- **Base and ring clocks:** on supported Intel family 6 models from Sandy
+  Bridge through Broadwell, `bus_clock` is the measured TSC rate divided by
+  the nominal multiplier. Only the exact MS-7883 rev. 1.0 board uses 1/32 MHz
+  steps. The display keeps two decimals for BCLK. The current per-die
+  `intel_uncore_frequency` ratio is multiplied by that base to get `ring_clock`.
+  Without a measured base, neither clock is guessed. Later CPUs report the
+  driver's nominal uncore frequency instead. Both paths require a whole ratio
+  from 1 to 127; neither uses min/max settings.
 - **Voltages:** VID is a request, not a measured supply. Unknown pins remain raw.
   The [MS-7883 profile][profile] requires the matching board revision, chip and
   driver. Its label and scaling estimates come from synthetic replay, not
   physical calibration. The inspector shows raw millivolts and the multiplier.
   GPU memory stays with its GPU. Explicit system DRAM rails and `jc42` or
   `spd5118` temperatures are grouped under **Memory / DIMMs**.
-- **Modules:** inventory is read on demand. `/usr/bin/udevadm`, when available,
+- **Memory inventory:** inventory is read on demand. `/usr/bin/udevadm`, when available,
   supplies cached firmware properties such as capacity, ranks, configured rate,
   maximum rate and configured voltage. A DDR clock equivalent is half the
   configured transfer rate, not a live measurement. Part-number manufacturer
@@ -96,6 +130,16 @@ before sharing. The program does not export DIMM serial numbers.
   may expose readable DDR4 or DDR5 EEPROMs. Supported layouts with valid base
   CRCs yield JEDEC timings and, for DDR4, supported XMP 2.0 profiles. They do
   not identify the active profile. Bus addresses are not slot numbers.
+- **Active DDR4:** on allowlisted Intel Xeon E5 v4 controllers, the Memory
+  snapshot shows CL-tRCD-tRP-tRAS, command rate, the other controller timings
+  in cycles and the separate chip settings. Channels are labeled by controller
+  layout and prefixed by PCI bus when multiple buses report timings. These are
+  not firmware slot labels. CL must agree with MR0 and refresh fields must be
+  plausible. The speed checks require a configured rate for every module and
+  DDR4 throughout. They use the highest reported rate, a grade from DDR4-1600
+  through DDR4-3200 and the widest populated chips per channel (least
+  restrictive x4 limits if unknown). Below-minimum values are comparisons,
+  not a stability test. Press `R` in Memory to read a new snapshot.
 
 ### Missing sensors or package watts?
 
@@ -105,8 +149,22 @@ energy counter is denied, the app can read a fresh, matching snapshot from the
 optional [Omarchy RAPL sampler][sampler] at `/run/omarchy-hwinfo/power.json`.
 Package power is displayed to one decimal place, like GPU power. Sampler 1.6.0
 and later supplies tenths; older whole-watt samples still work and show `.0`.
-The app does not install or start that service, change permissions, load drivers or
-probe raw I²C buses. Without a readable source, the value stays unavailable.
+The same optional runtime directory can supply `clocks.json` for TSC and
+permission-denied die ratios, and `memory.json` for controller data. Power
+and clocks expire after 8 seconds; memory expires after 150 seconds. Readers
+check boot time, exact version-1 schemas, bounds, owner and permissions. They
+reject symlinks, future timestamps, duplicate keys and partial records.
+
+Rust can also work without those services. It reads fixed PCI configuration
+words only for recognized Intel functions, rechecking the ID on the opened
+file. For supported systems without a fresh clock record it can use the
+kernel's TSC calibration from a bounded, read-only `/usr/bin/dmesg` query.
+If the uncore driver is absent, Intel family 6 models 63, 79 and 86 with
+a known base multiplier can use one read of MSR `0x621` per die. These
+paths only use access the process already has. The app does not install or
+start services, request privileges, change permissions, write hardware,
+load drivers or probe raw I²C buses. Without a readable source, the value
+stays unavailable.
 
 ## Development
 
@@ -117,15 +175,16 @@ cargo test --locked
 ```
 
 Tests include synthetic sysfs trees, power-counter resets and wraps, DDR4/XMP
-and DDR5 data, sensor filtering and terminal layout. CLI tests also exercise
+and DDR5 data, PCI and MSR fixtures, snapshot validation, sensor filtering
+and terminal layout. CLI tests also exercise
 read-only snapshots on the local machine without requiring specific hardware.
 
 ## License and origin
 
 GNU General Public License version 3 only. See [LICENSE](LICENSE).
-The sensor behavior and board profiles were ported from
-[omarchy-hwinfo 1.5.0][origin]. This independent project is not affiliated
-with HWiNFO.
+The original sensor behavior and board profiles were ported from
+[omarchy-hwinfo 1.5.0][origin]. Controller and clock decoding follow the
+newer Omarchy collector. This independent project is not affiliated with HWiNFO.
 
 [origin]: https://github.com/TyphooN-/omarchy-hwinfo/tree/e29f1f6460072ffbaa9b492861372731931d8d28
 [profile]: https://github.com/TyphooN-/omarchy-hwinfo/blob/e29f1f6460072ffbaa9b492861372731931d8d28/docs/ms-7883-voltage-profile.md

@@ -63,7 +63,9 @@ Square cell edges throughout.
 
 ## Components
 
-Numbered tabs use a visible active marker. Device headings use disclosure signs, readings have units, and a persistent pointer marks the focused line. A dash is missing, never zero. Distinguish waiting, no data, unreadable inventory and stale results. Modules separates firmware slots from stored SPD profiles.
+Numbered tabs use a visible active marker: Electrical, Temperature, All sensors, Memory, CPU and Graphics. Keep all six keys visible even at minimum width. CPU and Graphics include whole device groups, not just their temperatures. Pair matched CPU clocks and temperatures in both CPU and All sensors.
+
+Device headings use disclosure signs, readings have units, and a persistent pointer marks the focused line. A dash is missing, never zero. Distinguish waiting, no data, unreadable inventory and stale results. Memory scrolls from live DRAM sensors into the controller, firmware and stored SPD snapshot. Group matching channels, wrap timing names with their cycle counts, and label warnings as actual/minimum even without color.
 
 ## Motion & Interaction
 

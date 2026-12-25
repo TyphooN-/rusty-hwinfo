@@ -8,37 +8,32 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 const HELP: &str = "Rusty HWInfo — read-only Linux hardware monitor
-Usage: rusty-hwinfo [--modules] [--once | --json]
-  --modules    Start on firmware and stored SPD details
+Usage: rusty-hwinfo [--memory | --modules | --cpu | --graphics] [--once | --json]
+  --memory     DRAM sensors, active DDR4 timings, firmware and stored SPD profiles
+  --modules    Alias for --memory; JSON keeps the inventory-only format
+  --cpu        CPU sensors and package power domains
+  --graphics   All graphics devices and their sensors
   --once       Print one plain report (automatic for pipes)
   --json       Print one JSON document instead of opening the TUI
   -h, --help   Show this help
   -V, --version  Print version
 
-1 Electrical   2 Temperature   3 All   4 Modules   ? Help   Q Quit";
+1 Electrical  2 Temperature  3 All sensors  4 Memory  5 CPU  6 Graphics
+Tab Cycle     ? Help         Q Quit";
 
-fn report(json: bool, modules: bool) -> io::Result<()> {
+fn report(json: bool, view: View) -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
-    if modules {
-        let inv = sensors::memory::inventory();
-        if json {
-            serde_json::to_writer(&mut out, &inv)?;
-            writeln!(out)?;
-        } else {
-            writeln!(
-                out,
-                "Rusty HWInfo · Firmware and stored SPD profiles, not live timings"
-            )?;
-            for line in display::modules(&inv, 256) {
-                writeln!(out, "{}", line.text)?;
-            }
-        }
+    if json && view == View::Memory {
+        // Keep the unwrapped inventory contract separate from sensor snapshots.
+        serde_json::to_writer(&mut out, &sensors::memory::inventory())?;
+        writeln!(out)?;
     } else {
         let mut collector = sensors::Collector::system();
         let mut snapshot = collector.snapshot();
         if snapshot
             .groups
             .iter()
+            .filter(|g| view.matches_group(g))
             .flat_map(|g| &g.sensors)
             .any(|r| r.status == "warming")
         {
@@ -46,21 +41,31 @@ fn report(json: bool, modules: bool) -> io::Result<()> {
             snapshot = collector.snapshot();
         }
         if json {
+            snapshot.groups.retain(|g| view.matches_group(g));
             serde_json::to_writer(&mut out, &snapshot)?;
             writeln!(out)?;
         } else {
             let mut model = Model::default();
+            model.view = view;
             model.update(snapshot);
             write!(out, "{}", display::plain(&model))?;
+            if view == View::Memory {
+                writeln!(out)?;
+                for line in display::modules(&sensors::memory::inventory(), 256) {
+                    writeln!(out, "{}", line.text)?;
+                }
+            }
         }
     }
     out.flush()
 }
 fn app() -> io::Result<ExitCode> {
-    let (mut modules, mut once, mut json) = (false, false, false);
+    let (mut view, mut once, mut json) = (None, false, false);
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
-            Some("--modules") => modules = true,
+            Some("--modules" | "--memory") if view.is_none() => view = Some(View::Memory),
+            Some("--cpu") if view.is_none() => view = Some(View::Cpu),
+            Some("--graphics") if view.is_none() => view = Some(View::Graphics),
             Some("--once") if !json => once = true,
             Some("--json") if !once => json = true,
             Some("-h" | "--help") => {
@@ -83,13 +88,9 @@ fn app() -> io::Result<ExitCode> {
         || !io::stdout().is_terminal()
         || std::env::var("TERM").as_deref() == Ok("dumb")
     {
-        report(json, modules)?;
+        report(json, view.unwrap_or(View::All))?;
     } else {
-        tui::run(if modules {
-            View::Modules
-        } else {
-            View::Electrical
-        })?;
+        tui::run(view.unwrap_or_default())?;
     }
     Ok(ExitCode::SUCCESS)
 }
