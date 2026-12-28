@@ -82,7 +82,10 @@ impl View {
         use Kind::*;
         match self {
             Self::Electrical => {
-                matches!(r.kind, Power | Limit | Voltage | Vid | Current | CpuClock)
+                matches!(
+                    r.kind,
+                    Power | Limit | Voltage | Vid | Current | CpuClock | Availability
+                )
             }
             Self::Temperature => r.kind == Temperature,
             Self::All | Self::Memory | Self::Cpu | Self::Graphics => true,

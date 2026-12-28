@@ -56,6 +56,16 @@ pub(super) struct Counter {
     range: Option<i64>,
 }
 impl Counter {
+    pub(super) fn hwmon(energy: i64, previous: Option<&Self>) -> (Self, Reading) {
+        let counter = Self {
+            at: Instant::now(),
+            energy,
+            range: None,
+        };
+        let watts = previous.ok_or("warming").and_then(|old| counter.watts(old));
+        (counter, watts)
+    }
+
     fn watts(&self, old: &Self) -> Reading {
         let seconds = self.at.duration_since(old.at).as_secs_f64();
         if !(0.2..=8.).contains(&seconds) || self.range != old.range {
@@ -269,7 +279,12 @@ pub(super) fn add_totals(groups: &mut Vec<Group>) {
             .filter(|(_, r)| r.kind == Kind::Power)
         {
             let (devices, key) = match g.kind {
-                "gpu" if matches!(row.id.as_str(), "power1_input" | "power1_average") => {
+                "gpu"
+                    if matches!(
+                        row.id.as_str(),
+                        "power1_input" | "power1_average" | "energy1_input" | "nvidia/power.draw"
+                    ) =>
+                {
                     (&mut gpus, g.id.split(":hwmon").next().unwrap_or_default())
                 }
                 "cpu_power" | "system" => {

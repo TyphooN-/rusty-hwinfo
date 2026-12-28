@@ -38,6 +38,7 @@ pub fn value(r: &Sensor, n: Option<f64>) -> String {
         Kind::CpuClock if r.method == "bus_clock" => format!("{v:.2} MHz"),
         Kind::CpuClock | Kind::Clock => format!("{v:.0} MHz"),
         Kind::Percent => format!("{v:.0} %"),
+        Kind::Availability => "—".into(),
     }
 }
 fn hint(r: &Sensor) -> String {

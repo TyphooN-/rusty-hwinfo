@@ -28,6 +28,43 @@ fn freq(policy: &Path, field: &str) -> Reading {
 fn quality(s: &Sensor) -> (bool, bool, bool) {
     (s.value.is_some(), s.method == "reading", !s.shared_policy)
 }
+// VMs without CPUFreq may expose reported MHz for logical CPUs, not physical cores.
+fn reported(root: &Path) -> Vec<Sensor> {
+    let Some(system) = root.parent() else {
+        return vec![];
+    };
+    let Ok(data) = bytes(&system.join("proc/cpuinfo"), 4 << 20) else {
+        return vec![];
+    };
+    let mut seen = BTreeSet::new();
+    let mut cpu = None;
+    let mut rows = vec![];
+    for line in String::from_utf8_lossy(&data).lines() {
+        let (key, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.trim();
+        if key.trim() == "processor" || line.trim().is_empty() {
+            cpu = re!(r"^[0-9]{1,6}$").is_match(value).then_some(value);
+        } else if key.trim() == "cpu MHz"
+            && let Some(id) = cpu
+            && re!(r"^[0-9]{1,6}(?:\.[0-9]{1,9})?$").is_match(value)
+            && let Ok(mhz) = value.parse::<f64>()
+            && mhz > 0.
+            && mhz <= 100000.
+            && seen.insert(id)
+        {
+            rows.push(Sensor::new(
+                format!("cpuinfo:{id}"),
+                &format!("CPU {id} reported frequency"),
+                Kind::CpuClock,
+                Ok(mhz),
+                "reading",
+                "/proc/cpuinfo · cpu MHz",
+            ));
+        }
+    }
+    rows
+}
+
 fn clocks(
     root: &Path,
     topology: &HashMap<u32, Core>,
@@ -36,10 +73,14 @@ fn clocks(
 ) -> Vec<Sensor> {
     let mut rows = HashMap::new();
     let mut policies = entries(root.join("devices/system/cpu/cpufreq"));
+    policies.retain(|p| re!(r"^policy[0-9]{1,6}$").is_match(name(p)));
+    if policies.is_empty() {
+        return reported(root);
+    }
     policies.sort_by_cached_key(|p| natural(name(p)));
     for p in policies {
         let id = name(&p);
-        if !re!(r"^policy[0-9]{1,6}$").is_match(id) || resolve(&p, root).as_ref() != Some(&p) {
+        if resolve(&p, root).as_ref() != Some(&p) {
             continue;
         }
         let Some(affected) = cpus(&text(p.join("affected_cpus"))) else {
@@ -230,7 +271,11 @@ pub(super) fn combine(c: &Collector, groups: &mut Vec<Group>) {
                 } else {
                     &c.cpu
                 },
-                "CPUFreq",
+                if frequencies.iter().any(|r| r.id.starts_with("cpuinfo:")) {
+                    "/proc/cpuinfo"
+                } else {
+                    "CPUFreq"
+                },
             );
             g.sensors = frequencies;
             groups.push(g);

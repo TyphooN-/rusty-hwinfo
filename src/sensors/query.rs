@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 pub(super) enum Query {
     Firmware,
     Tsc,
+    Nvidia,
 }
 
 impl Query {
@@ -15,6 +16,14 @@ impl Query {
             Self::Firmware => (
                 "/usr/bin/udevadm",
                 &["info", "--query=property", "--path=/sys/class/dmi/id"],
+                65_536,
+            ),
+            Self::Nvidia => (
+                "/usr/bin/nvidia-smi",
+                &[
+                    "--query-gpu=pci.bus_id,name,power.draw,power.limit,temperature.gpu,utilization.gpu,utilization.memory,clocks.current.graphics,clocks.current.memory,fan.speed,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
                 65_536,
             ),
             Self::Tsc => (

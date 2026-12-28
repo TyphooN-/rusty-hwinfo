@@ -88,8 +88,31 @@ fn device_group(c: &Collector, chip: &str, device: &Path, board: &str) -> Group 
         "hwmon:{chip}:{}",
         device.strip_prefix(&c.root).unwrap_or(device).display()
     );
-    let (kind, model) = match chip {
-        "amdgpu" | "radeon" | "nouveau" | "i915" | "xe" | "nvidia" => {
+    let driver = chip.to_ascii_lowercase().replace('-', "_");
+    let (kind, model) = match driver.as_str() {
+        s if matches!(
+            s,
+            "amdgpu"
+                | "radeon"
+                | "nouveau"
+                | "i915"
+                | "xe"
+                | "nvidia"
+                | "nvidia_gpu"
+                | "panfrost"
+                | "panthor"
+                | "mali"
+                | "lima"
+                | "msm_gpu"
+                | "adreno"
+                | "vc4"
+                | "v3d"
+                | "asahi"
+                | "gpu_thermal"
+        ) || s.starts_with("xe_gt")
+            || s.starts_with("i915_gt")
+            || (!slot.is_empty() && gpu::display(&text(device.join("class")))) =>
+        {
             if !slot.is_empty() {
                 id = format!("gpu:{slot}");
             }
@@ -107,14 +130,81 @@ fn device_group(c: &Collector, chip: &str, device: &Path, board: &str) -> Group 
                 },
             )
         }
-        "coretemp" | "k10temp" | "zenpower" | "amd_energy" | "fam15h_power" | "sbrmi"
-        | "cpu_thermal" | "x86_pkg_temp" => ("cpu", c.cpu.clone()),
+        s if matches!(
+            s,
+            "coretemp"
+                | "k8temp"
+                | "k10temp"
+                | "zenpower"
+                | "zenpower3"
+                | "amd_energy"
+                | "fam15h_power"
+                | "sbrmi"
+                | "sbtsi"
+                | "sbtsi_temp"
+                | "amd_hsmp"
+                | "via_cputemp"
+                | "intel_peci"
+                | "peci_cputemp"
+                | "peci_cpu"
+                | "power_meter_cpu"
+        ) || cpu_zone(s) =>
+        {
+            ("cpu", c.cpu.clone())
+        }
         "nvme" | "drivetemp" => ("storage", text(device.join("model"))),
-        _ if [
-            "nct", "it87", "w83", "f718", "asus", "gigabyte", "asrock", "msi",
-        ]
-        .iter()
-        .any(|s| chip.starts_with(s)) =>
+        s if board_zone(s)
+            || [
+                "nct",
+                "it86",
+                "it87",
+                "it88",
+                "it89",
+                "w83",
+                "wpc",
+                "f718",
+                "f753",
+                "sch56",
+                "sch31",
+                "smsc",
+                "dme17",
+                "asus",
+                "gigabyte",
+                "asrock",
+                "msi",
+                "biostar",
+                "evga",
+                "supermicro",
+                "dell_smm",
+                "dell_ddv",
+                "dell_wmi",
+                "thinkpad",
+                "thinkstation",
+                "lenovo",
+                "ideapad",
+                "hp_wmi",
+                "hp_smm",
+                "hp_omen",
+                "omen",
+                "apple_smc",
+                "applesmc",
+                "macsmc",
+                "framework",
+                "cros_ec",
+                "acer_wmi",
+                "fujitsu",
+                "fsc",
+                "scylla",
+                "intel_pch",
+                "pch_",
+                "ipmisensor",
+                "ipmi_",
+                "via686",
+                "sis5595",
+                "abit",
+            ]
+            .iter()
+            .any(|prefix| s.starts_with(prefix)) =>
         {
             ("board", board.to_owned())
         }
@@ -225,7 +315,116 @@ pub(super) fn ms7883(dmi: &Path, vendor: &str, model: &str) -> bool {
         && text(dmi.join("board_version")) == "1.0"
 }
 
-pub(super) fn collect(c: &Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> {
+fn board_name(root: &Path, dmi: &Path, vendor: &str, model: &str) -> String {
+    // Do not use fallback DMI fields for the exact board calibration gate.
+    let usable = |v: &str| {
+        let label = clean(v);
+        match label.to_ascii_lowercase().as_str() {
+            ""
+            | "unknown"
+            | "undefined"
+            | "not specified"
+            | "not provided"
+            | "not available"
+            | "none"
+            | "n/a"
+            | "to be filled by o.e.m."
+            | "default string"
+            | "system product name"
+            | "base board product name"
+            | "system manufacturer"
+            | "base board manufacturer" => None,
+            _ => Some(label),
+        }
+    };
+    let vendor = usable(vendor)
+        .or_else(|| usable(&text(dmi.join("sys_vendor"))))
+        .unwrap_or_default();
+    let model = usable(model)
+        .or_else(|| usable(&text(dmi.join("product_name"))))
+        .unwrap_or_default();
+    let name = clean(&format!("{vendor} {model}"));
+    if name.is_empty() {
+        clean(&text(root.join("firmware/devicetree/base/model")))
+    } else {
+        name
+    }
+}
+
+fn cpu_zone(s: &str) -> bool {
+    re!(r"^(?:x86_pkg_temp|cpu[0-9]*_(?:(?:big|little)_)?therm(?:al)?[0-9]*|cpu_temp[0-9]*|cpuss_[0-9]+_therm|soc_therm(?:al)?[0-9]*|bigcore_thermal|littlecore_thermal)$").is_match(s)
+}
+fn board_zone(s: &str) -> bool {
+    re!(r"^(?:acpitz|pch_[a-z0-9_]+|board_thermal|motherboard|motherboard_thermal|system_thermal)$")
+        .is_match(s)
+}
+
+// Avoid duplicating a thermal zone already exposed via hwmon.
+fn thermal_zones(c: &Collector, board: &str, groups: &mut Vec<Group>) {
+    let mut measured = HashSet::new();
+    let mut cpu_temp = false;
+    for g in groups.iter() {
+        for r in g
+            .sensors
+            .iter()
+            .filter(|r| r.kind == Temperature && r.value.is_some())
+        {
+            if let Some((chip, _)) = r.source.split_once('/') {
+                measured.insert(chip.to_ascii_lowercase().replace('-', "_"));
+            }
+            cpu_temp |= g.kind == "cpu" && g.id != "cpu:board";
+        }
+    }
+    for entry in entries(c.root.join("class/thermal")) {
+        let id = name(&entry);
+        if !re!(r"^thermal_zone[0-9]+$").is_match(id) {
+            continue;
+        }
+        let Some(zone) = resolve(&entry, &c.root) else {
+            continue;
+        };
+        let label = clean(&text(zone.join("type")))
+            .chars()
+            .take(48)
+            .collect::<String>();
+        let tag = label.to_ascii_lowercase().replace('-', "_");
+        if measured.contains(&tag) {
+            continue;
+        }
+        let (kind, title) = if !cpu_temp && cpu_zone(&tag) {
+            ("cpu", if c.cpu.is_empty() { "CPU" } else { &c.cpu[..] })
+        } else if board_zone(&tag) {
+            (
+                "board",
+                if board.is_empty() {
+                    "Motherboard"
+                } else {
+                    board
+                },
+            )
+        } else {
+            continue;
+        };
+        let v = number(zone.join("temp")).and_then(|n| {
+            (-100000..=250000)
+                .contains(&n)
+                .then_some(n as f64 / 1000.)
+                .ok_or("unavailable")
+        });
+        let mut g = Group::new(format!("thermal:{id}"), kind, title, &label);
+        g.sensors.push(Sensor::new(
+            "temp",
+            &label,
+            Temperature,
+            v,
+            "reading",
+            &format!("thermal/{id}/temp"),
+        ));
+        groups.push(g);
+    }
+}
+
+pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> {
     let root = &c.root;
     let chips: BTreeMap<_, _> = entries(root.join("class/hwmon"))
         .iter()
@@ -238,12 +437,19 @@ pub(super) fn collect(c: &Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> 
         .collect();
     let dmi = root.join("class/dmi/id");
     let (vendor, model) = (text(dmi.join("board_vendor")), text(dmi.join("board_name")));
-    let board = clean(&format!("{vendor} {model}"));
+    let board = board_name(root, &dmi, &vendor, &model);
     let msi =
         ms7883(&dmi, &vendor, &model) && chips.values().filter(|v| *v == "nct6792").count() == 1;
     let mut groups = vec![];
     let mut memory = Group::new("memory:dram", "memory", "Memory / DIMMs", "System DRAM");
     let mut used = HashSet::new();
+    let mut next_energy = HashMap::new();
+    let mut cpu = Group::new(
+        "cpu:board",
+        "cpu",
+        if c.cpu.is_empty() { "CPU" } else { &c.cpu },
+        "Motherboard sensors",
+    );
     for (path, chip) in chips {
         let Some(parent) = path.parent() else {
             continue;
@@ -269,14 +475,10 @@ pub(super) fn collect(c: &Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> 
                 == Some(root.join("bus/platform/drivers/nct6775"));
         let chip = clean(&chip);
         let mut g = device_group(c, &chip, &device, &board);
-        if !used.insert(g.id.clone()) {
+        if used.contains(&g.id) {
             g.id.push_str(&format!(":{}", name(&path)));
         }
-        let sleeping = g.kind == "gpu"
-            && matches!(
-                text(device.join("power/runtime_status")).as_str(),
-                "suspended" | "suspending"
-            );
+        let sleeping = g.kind == "gpu" && gpu::sleeping(&device);
         let read = |file: &str| {
             if sleeping {
                 Err("sleeping")
@@ -285,6 +487,7 @@ pub(super) fn collect(c: &Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> 
             }
         };
         let mut channels: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        let mut counters = Vec::new();
         for file in entries(&path) {
             let key = name(&file);
             if let Some(m) =
@@ -295,6 +498,8 @@ pub(super) fn collect(c: &Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> 
                     .entry(m[1].to_owned())
                     .or_default()
                     .insert(m[2].to_owned());
+            } else if re!(r"^energy[0-9]{1,3}_input$").is_match(key) {
+                counters.push(file);
             } else if re!(r"^cpu[0-9]{1,3}_vid$").is_match(key) {
                 g.sensors.push(Sensor::new(
                     key,
@@ -303,6 +508,38 @@ pub(super) fn collect(c: &Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> 
                     read(key).map(|v| v as f64 / 1e3),
                     "request",
                     &format!("{chip}/{key}"),
+                ));
+            }
+        }
+        // Cumulative microjoules; only substitute for missing power channels.
+        if matches!(g.kind, "cpu" | "gpu" | "board") {
+            for path in counters {
+                let file = name(&path);
+                let (stem, _) = file.split_once('_').unwrap();
+                let power = format!("power{}", &stem[6..]);
+                if channels
+                    .get(&power)
+                    .is_some_and(|m| m.contains("input") || m.contains("average"))
+                {
+                    continue;
+                }
+                let watts = read(file).and_then(|raw| {
+                    if raw < 0 {
+                        return Err("unavailable");
+                    }
+                    let (counter, watts) = power::Counter::hwmon(raw, c.hwmon_energy.get(&path));
+                    next_energy.insert(path.clone(), counter);
+                    watts
+                });
+                let label = text(path.with_file_name(format!("{stem}_label")));
+                let title = if label.is_empty() { stem } else { &label };
+                g.sensors.push(Sensor::new(
+                    file,
+                    &format!("{title} power"),
+                    Power,
+                    watts,
+                    "counter",
+                    &format!("{chip}/{file}"),
                 ));
             }
         }
@@ -394,10 +631,16 @@ pub(super) fn collect(c: &Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> 
                     &format!("{chip}/{key}"),
                 ));
             }
-            if memory_row {
+            let processor=g.kind=="board" && matches!(kind,Voltage|Power|Current|Temperature)
+                && re!(r"(?i-u)^(?:cpu[0-9]*(?:[ _-]+(?:core|vcore|soc|package|vccsa|vccio|sa|vddcr|die|temp|temperature|power|voltage|current))?|vcore|vddcr[ _-]cpu)(?:[ _-]+(?:voltage|current|power|temp|temperature))?$").is_match(&kernel);
+            if memory_row || processor {
+                if !rows.is_empty() {
+                    used.insert(g.id.clone());
+                }
+                let target = if memory_row { &mut memory } else { &mut cpu };
                 for mut row in rows {
                     row.id = format!("{}/{}", g.id, row.id);
-                    memory.sensors.push(row);
+                    target.sensors.push(row);
                 }
             } else {
                 g.sensors.extend(rows);
@@ -408,8 +651,26 @@ pub(super) fn collect(c: &Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> 
             navi21(&device, &mut g.sensors);
         }
         if !g.sensors.is_empty() {
+            used.insert(g.id.clone());
             groups.push(g);
         }
+    }
+    c.hwmon_energy = next_energy;
+    if !cpu.sensors.is_empty() {
+        groups.push(cpu);
+    }
+    thermal_zones(c, &board, &mut groups);
+    if !board.is_empty() && !groups.iter().any(|g| g.kind == "board") {
+        let mut g = Group::new("board:identity", "board", &board, "Motherboard");
+        g.sensors.push(Sensor::new(
+            "board/telemetry",
+            "Board telemetry",
+            Availability,
+            Err("unavailable"),
+            "reading",
+            "hwmon / thermal",
+        ));
+        groups.push(g);
     }
     if !memory.sensors.is_empty() {
         groups.push(memory);

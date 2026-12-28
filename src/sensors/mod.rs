@@ -27,6 +27,7 @@ pub enum Kind {
     Fan,
     Clock,
     Percent,
+    Availability,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -166,6 +167,7 @@ fn natural(s: &str) -> String {
 
 mod clocks;
 mod cpu;
+mod gpu;
 mod hwmon;
 pub mod memory;
 mod power;
@@ -174,10 +176,12 @@ mod service;
 mod supply;
 pub struct Collector {
     cpu: String,
+    nvidia_query: Option<fn() -> Option<String>>,
     clocks: clocks::Platform,
     amd: std::collections::HashMap<String, String>,
     root: PathBuf,
     energy: std::collections::HashMap<PathBuf, power::Counter>,
+    hwmon_energy: std::collections::HashMap<PathBuf, power::Counter>,
 }
 impl Collector {
     pub fn system() -> Self {
@@ -187,6 +191,12 @@ impl Collector {
         let (cpu, clocks) = clocks::Platform::detect(system);
         Self {
             root: system.join("sys"),
+            nvidia_query: if system == Path::new("/") && Path::new("/usr/bin/nvidia-smi").is_file()
+            {
+                Some(|| query::Query::Nvidia.output())
+            } else {
+                None
+            },
             cpu,
             clocks,
             amd: if system == Path::new("/") {
@@ -195,14 +205,32 @@ impl Collector {
                 Default::default()
             },
             energy: Default::default(),
+            hwmon_energy: Default::default(),
         }
     }
     pub fn snapshot(&mut self) -> Snapshot {
         let (mut groups, paths) = supply::collect(&self.root);
         groups.extend(hwmon::collect(self, &paths));
         groups.extend(power::collect(&self.root, &mut self.energy));
+        gpu::collect(self, &mut groups);
         power::add_totals(&mut groups);
         cpu::combine(self, &mut groups);
+        if !self.cpu.is_empty()
+            && !groups
+                .iter()
+                .any(|g| matches!(g.kind, "cpu" | "cpu_power") && !g.sensors.is_empty())
+        {
+            let mut cpu = Group::new("cpu:identity", "cpu", &self.cpu, "CPU");
+            cpu.sensors.push(Sensor::new(
+                "cpu/telemetry",
+                "CPU telemetry",
+                Kind::Availability,
+                Err("unavailable"),
+                "reading",
+                "hwmon / thermal / CPUFreq",
+            ));
+            groups.push(cpu);
+        }
         let order = [
             "system",
             "cpu_power",

@@ -81,7 +81,11 @@ impl Platform {
                 }
             }
         }
-        let name = fields.remove("model name").unwrap_or_default();
+        let name = fields
+            .remove("model name")
+            .or_else(|| fields.remove("Processor"))
+            .or_else(|| fields.remove("Hardware"))
+            .unwrap_or_default();
         let field = |k| fields.get(k).map(String::as_str).unwrap_or("");
         let model = (field("vendor_id") == "GenuineIntel"
             && field("cpu family") == "6"

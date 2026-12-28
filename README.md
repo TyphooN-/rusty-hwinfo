@@ -68,6 +68,7 @@ and `truncated`. Each group contains `sensors` with a `label`, `kind`, `value`,
 `source`, `method` and `status`. A missing value is `null`. Units by kind:
 `power` and `limit` in W, `voltage` and `vid` in V, `current` in A, `temperature`
 in °C, `clock` and `cpu_clock` in MHz, `fan` in RPM and `percent` in %.
+An `availability` row has a null value and a device status instead of a unit.
 Inventory output has `firmware`, `modules`, `spd`, `spdUnreadable` and
 `controller`. These are the fields inside the Omarchy collector's `memory`
 object; Rust returns them directly, without a wrapper. `controller` contains:
@@ -87,16 +88,56 @@ Reports can contain device names, part numbers and bus locations. Check them
 before sharing. The program does not export DIMM serial numbers, register
 contents or kernel messages. It never reads the scrambler seed.
 
+## Hardware coverage and missing readings
+
+Open **Graphics** (`6`) to see all graphics readings, not just electrical ones.
+Over SSH, run `rusty-hwinfo --graphics --once` for the same view.
+PCI display devices, including headless 3D controllers, can appear without a
+monitor, a desktop session or a `hwmon` driver. PCI addresses distinguish
+identical cards. An `availability` row means the device was identified but has
+no readings here. It has no unit and is never treated as zero watts.
+
+- **NVIDIA:** With the NVIDIA driver, run `nvidia-smi -L` as the same user on
+  the machine being monitored. If that fails, check that the matching driver
+  utilities are installed (`nvidia-utils` on Arch) and the device is accessible
+  in that session or container. The optional `/usr/bin/nvidia-smi` query reads
+  names, watts, power limits, temperature, utilization, clocks, fan percentage
+  and VRAM use without X11. Unsupported fields may be absent. A failed query
+  leaves PCI discovery and native sensors intact. To avoid waking a sleeping
+  NVIDIA GPU, the all-card query is skipped while one is runtime-suspended.
+  Nouveau uses the kernel's sensor interfaces; it does not require NVIDIA tools.
+- **AMD and Intel graphics:** AMDGPU can report GPU and memory-controller load
+  and VRAM use in addition to `hwmon` readings. Intel i915 and Xe can report
+  actual GT clocks via DRM. GPU `devfreq` clocks on platforms such as Mali
+  and Adreno are labeled as reported clocks. Memory-controller load measures
+  activity; **VRAM used** is the percentage of capacity occupied.
+- **CPUs:** Intel `coretemp` and PECI, AMD `k10temp`, `zenpower` and energy
+  counters, and CPU or SoC thermal zones are supported where exposed. Without
+  CPUFreq policies, a reported MHz value from `/proc/cpuinfo` is for a logical
+  CPU, not a measured physical-core clock. This is common in virtual machines.
+- **Motherboards:** The sensor chip and kernel driver determine coverage, not a
+  board-brand whitelist. Examples include Nuvoton, ITE, Winbond, Fintek, ASUS,
+  Gigabyte, MSI, ASRock and server or laptop controllers (including Dell, HP,
+  Lenovo and Apple). Firmware can identify a board even without sensor drivers.
+  Explicit CPU and DRAM channels move to their device groups; unknown voltage
+  inputs stay raw. A supported brand does not imply a calibrated board layout.
+
+No driver is loaded and no hardware permissions are changed by the collector.
+The [Linux sensor ABI](https://docs.kernel.org/hwmon/sysfs-interface.html) and
+[NVIDIA query interface](https://docs.nvidia.com/deploy/nvidia-smi/) expose
+only what the hardware, drivers and current user allow.
+
 ## What the numbers mean
 
-- **Power:** Linux `hwmon`, `powercap` and `power_supply` determine coverage.
+- **Power:** Sources include `hwmon`, `powercap`, `power_supply` and NVIDIA SMI.
   Direct power takes precedence over energy deltas. A counter needs two samples;
   a one-shot report waits briefly for the second. Limits are not consumption,
   USB-C contracts are not measured load, and overlapping domains are not summed.
   Battery power is a magnitude; the group status shows charge direction. `~`
   marks estimates, including voltage × current on unambiguous PMBus pages.
-- **Total GPU Power Draw** sums one primary `power1` reading per reporting GPU,
-  preferring input over driver average and counting duplicate PCI channels once.
+- **Total GPU Power Draw** uses one primary reading per reporting GPU: `power1`
+  input or driver average, a `hwmon` energy delta on energy-only devices, or
+  NVIDIA `power.draw`. Duplicate PCI channels count once.
   **Total System Power Draw** uses a readable RAPL platform (PSys) meter when
   available. Otherwise **~** marks a CPU package + GPU estimate, not wall power. It
   excludes other loads such as drives, fans and PSU losses. Integrated GPU and

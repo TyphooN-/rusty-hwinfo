@@ -3,6 +3,7 @@ use std::os::unix::fs::symlink;
 use tempfile::TempDir;
 
 mod clocks;
+mod vendors;
 
 struct Tree(TempDir);
 impl Tree {
