@@ -79,6 +79,8 @@ fn device_reports_and_help_use_six_views() {
         "--memory",
         "--cpu",
         "--graphics",
+        "./install.sh --sampler-only",
+        "rusty-hwinfo checkout",
     ] {
         assert!(help.contains(key), "missing {key}");
     }

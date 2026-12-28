@@ -45,6 +45,40 @@ fn rows(t: &Tree) -> Vec<Sensor> {
 }
 
 #[test]
+fn multi_socket_base_clock_is_not_a_third_processor() {
+    let t = Tree::new();
+    processor(&t, "GenuineIntel", "6", "62", "@ 2.70GHz");
+    t.put("devices/system/cpu", &[("present", "0-1")]);
+    t.put(
+        "devices/system/cpu/cpu1/topology",
+        &[
+            ("physical_package_id", "1"),
+            ("die_id", "1"),
+            ("core_id", "0"),
+        ],
+    );
+    for i in 0..2 {
+        t.put(
+            &format!("class/powercap/intel-rapl:{i}"),
+            &[("name", &format!("package-{i}")), ("power_uw", "46000000")],
+        );
+    }
+    let groups = t.read();
+    let clock = groups
+        .iter()
+        .find(|g| g.sensors.iter().any(|r| r.id == "clock:base"))
+        .unwrap();
+    assert_eq!(clock.label, "CPU reference clock");
+    assert_eq!(
+        groups
+            .iter()
+            .filter(|g| g.label.contains("Test CPU"))
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn measured_base_and_ring_share_the_package_and_not_the_core_policy() {
     let t = Tree::new();
     processor(&t, "GenuineIntel", "6", "79", "@ 2.20GHz");

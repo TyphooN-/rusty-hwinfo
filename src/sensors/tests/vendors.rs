@@ -8,6 +8,129 @@ fn pci(t: &Tree, slot: &str, vendor: &str, class: &str) -> PathBuf {
 }
 
 #[test]
+fn socket_local_pairing_requires_unambiguous_coretemp_devices() {
+    let t = Tree::new();
+    let cpu = "devices/system/cpu";
+    t.put(cpu, &[("present", "0-1")]);
+    for n in 0..2 {
+        let id = n.to_string();
+        t.put(
+            &format!("{cpu}/cpu{n}/topology"),
+            &[
+                ("physical_package_id", &id),
+                ("die_id", &id),
+                ("core_id", "8"),
+            ],
+        );
+        t.put(
+            &format!("{cpu}/cpufreq/policy{n}"),
+            &[
+                ("affected_cpus", &id),
+                ("scaling_cur_freq", &(1500000 + n * 100000).to_string()),
+            ],
+        );
+        t.put(
+            &format!("class/hwmon/hwmon{}", 1 - n),
+            &[
+                ("name", "coretemp"),
+                ("temp1_label", &format!("Package id {n}")),
+                ("temp1_input", "39000"),
+                ("temp2_label", "Core 8"),
+                ("temp2_input", &(34000 + n * 1000).to_string()),
+            ],
+        );
+        t.put(
+            &format!("class/powercap/intel-rapl:{}", 1 - n),
+            &[
+                ("name", &format!("package-{n}")),
+                ("power_uw", &(40_000_000 + n * 1_000_000).to_string()),
+            ],
+        );
+        t.put(
+            &format!("class/powercap/intel-rapl:{}:1", 1 - n),
+            &[("name", "dram"), ("power_uw", "4000000")],
+        );
+    }
+    let groups = t.read();
+    for n in 0..2 {
+        let pkg = groups
+            .iter()
+            .find(|g| g.id == format!("cpu:package:{n}"))
+            .unwrap();
+        assert!(pkg.label.contains(&format!("CPU package {n}")));
+        let temp = find(pkg, "Core 8");
+        let freq = find(pkg, "Core 8 frequency");
+        assert_eq!(find(pkg, "Package power").value, Some(40. + f64::from(n)));
+        assert_eq!(temp.value, Some(34. + f64::from(n)));
+        assert_eq!(freq.value, Some(1500. + 100. * f64::from(n)));
+        assert_eq!(freq.core_temp_id.as_ref(), Some(&temp.id));
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.id == format!("powercap:intel-rapl:{}:1", 1 - n)
+                    && g.detail.contains(&format!("CPU package {n}")))
+        );
+    }
+    t.put("class/hwmon/hwmon0", &[("temp1_label", "Package id 0")]);
+    assert!(
+        t.read()
+            .iter()
+            .flat_map(|g| &g.sensors)
+            .all(|r| r.core_temp_id.is_none())
+    );
+}
+
+#[test]
+fn acpi_meter_is_not_a_component_or_an_estimate() {
+    let t = Tree::new();
+    t.put(
+        "class/powercap/intel-rapl:0",
+        &[("name", "package-0"), ("power_uw", "46000000")],
+    );
+    t.put(
+        "class/hwmon/hwmon0",
+        &[("name", "amdgpu"), ("power1_input", "15000000")],
+    );
+    t.put(
+        "class/hwmon/hwmon1",
+        &[
+            ("name", "power_meter"),
+            ("power1_is_battery", "0"),
+            ("power1_average", "340000000"),
+            ("power1_cap", "560000000"),
+        ],
+    );
+    let system = || {
+        t.read()
+            .into_iter()
+            .filter(|g| g.kind == "system")
+            .flat_map(|g| g.sensors)
+            .filter(|r| r.kind == Kind::Power)
+            .map(|r| (r.label, r.value, r.method))
+            .collect::<Vec<_>>()
+    };
+    let meter = ("ACPI meter power".to_owned(), Some(340.), "driver_avg");
+    assert_eq!(system(), vec![meter.clone()]);
+    t.put("class/hwmon/hwmon1", &[("power1_is_battery", "1")]);
+    assert_eq!(
+        system(),
+        vec![("Total System Power Draw".into(), Some(61.), "package_gpu")]
+    );
+    t.put("class/hwmon/hwmon1", &[("power1_is_battery", "0")]);
+    t.put(
+        "class/powercap/intel-rapl:1",
+        &[("name", "psys"), ("power_uw", "98000000")],
+    );
+    assert_eq!(
+        system(),
+        vec![
+            meter,
+            ("Total System Power Draw".into(), Some(98.), "reading")
+        ]
+    );
+}
+
+#[test]
 fn reported_frequency_fallback_only_without_policies() {
     let t = Tree::new();
     let path = t.0.path().join("proc");
@@ -326,6 +449,56 @@ fn thermal_fallback_and_motherboard_labels() {
 }
 
 const CSV: &str = "00000001:0A:00.0, NVIDIA RTX A, 60.25, 200, 61, 93, 12, 1600, 8600, 45, 100, 400\n00000000:0A:00.0, NVIDIA RTX A, 50, N/A, 57, 0, [Not Supported], 200, 240, N/A, 5, 0\n";
+
+#[test]
+fn server_graphics_identifies_matrox_without_claiming_sensors() {
+    let t = Tree::new();
+    t.put(
+        "bus/pci/devices/0000:0a:00.0",
+        &[
+            ("vendor", "0x102b"),
+            ("device", "0x0534"),
+            ("class", "0x030000"),
+        ],
+    );
+    let g = Collector::at(t.0.path()).snapshot().groups;
+    assert_eq!(g[0].label, "Matrox G200eR2");
+    assert_eq!(g[0].sensors.len(), 1);
+    assert_eq!(g[0].sensors[0].kind, Kind::Availability);
+}
+
+#[test]
+fn nvidia_extra_draw_is_optional_and_bound_to_pci_domain() {
+    const PRIMARY: &str = "00000000:42:00.0, NVIDIA GTX, N/A, 120, 29, 7, 0, 200, 405, 30, 40, 4096\n00000001:42:00.0, NVIDIA GTX, 0, 120, 31, 7, 0, 200, 405, 30, 40, 4096\n";
+    let t = Tree::new();
+    let mut c = Collector::at(t.0.path());
+    c.nvidia_query = Some(|| Some(PRIMARY.into()));
+    c.nvidia_power_query =
+        Some(|| Some("0001:42:00.0, 40, 30\n0000:42:00.0, 12.25, 10.5\n".into()));
+    let g = c.snapshot().groups;
+    assert_eq!(
+        find(&g[0], "GPU power").source,
+        "nvidia-smi/power.draw.instant"
+    );
+    assert_eq!(find(&g[0], "Total GPU Power Draw").value, Some(12.25));
+    assert_eq!(find(&g[0], "GPU power limit").value, Some(120.));
+    assert_eq!(find(&g[1], "GPU power").value, Some(0.));
+    c.nvidia_power_query = Some(|| Some("00000000:42:00.0, N/A, 10.5".into()));
+    let g = c.snapshot().groups;
+    assert_eq!(find(&g[0], "GPU power").method, "driver_avg");
+    assert_eq!(find(&g[0], "Total GPU Power Draw").value, Some(10.5));
+    c.nvidia_power_query = Some(|| Some("0000:42:00.0, 1, 2\n".repeat(2)));
+    assert_eq!(
+        find(&c.snapshot().groups[0], "Total GPU Power Draw").value,
+        None
+    );
+    c.nvidia_power_query = Some(|| panic!("retry too soon"));
+    assert_eq!(find(&c.snapshot().groups[0], "GPU power").value, None);
+    c.next_power_probe = std::time::Instant::now();
+    c.nvidia_query = Some(|| Some(PRIMARY.replace("N/A", "23")));
+    c.nvidia_power_query = Some(|| panic!("already has power"));
+    assert_eq!(find(&c.snapshot().groups[0], "GPU power").value, Some(23.));
+}
 
 #[test]
 fn nvidia_pci_identity_units_and_no_double_counting() {

@@ -42,6 +42,25 @@ pub fn value(r: &Sensor, n: Option<f64>) -> String {
     }
 }
 fn hint(r: &Sensor) -> String {
+    if r.status == "sampler_unavailable" {
+        return "check RAPL sampler".into();
+    }
+    if r.status == "unavailable" {
+        if r.source == "nvidia-smi/power.draw" {
+            return "NVIDIA draw not reported".into();
+        }
+        if r.method == "sum" {
+            return "missing GPU draw".into();
+        }
+        if r.kind == Kind::Availability {
+            return match r.id.as_str() {
+                "board/telemetry" => "no board sensors exposed",
+                "gpu/telemetry" => "no GPU sensors exposed",
+                _ => "no sensors exposed",
+            }
+            .into();
+        }
+    }
     let mut description = match r.method {
         "raw" => "raw input",
         "driver_avg" => "driver average",
@@ -74,6 +93,12 @@ fn hint(r: &Sensor) -> String {
     }
 }
 fn inspector(r: &Sensor) -> String {
+    if r.status == "sampler_unavailable" {
+        return format!(
+            "{} · check omarchy-hwinfo-rapl.timer · {}",
+            r.label, r.source
+        );
+    }
     format!("{} · {} · {}", r.label, hint(r), r.source)
 }
 
@@ -573,6 +598,22 @@ mod tests {
         let report = plain(&model);
         assert!(report.contains("Base clock: 104.09 MHz"));
         assert!(report.contains("Ring clock: 2811 MHz"));
+    }
+    #[test]
+    fn missing_power_explains_the_source_instead_of_calling_it_a_driver_reading() {
+        let mut row = Sensor::new(
+            "nvidia/power.draw",
+            "GPU power",
+            Kind::Power,
+            Err("unavailable"),
+            "reading",
+            "nvidia-smi/power.draw",
+        );
+        assert_eq!(hint(&row), "NVIDIA draw not reported");
+        row.status = "sampler_unavailable";
+        row.method = "rapl_service";
+        assert!(inspector(&row).contains("omarchy-hwinfo-rapl.timer"));
+        assert!(hint(&row).contains("sampler"));
     }
     #[test]
     fn missing_not_zero_and_estimates_explained() {

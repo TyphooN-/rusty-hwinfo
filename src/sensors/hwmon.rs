@@ -152,6 +152,7 @@ fn device_group(c: &Collector, chip: &str, device: &Path, board: &str) -> Group 
         {
             ("cpu", c.cpu.clone())
         }
+        "mpt2sas" | "mpt3sas" | "mpi3mr" => ("storage", "SAS controller".into()),
         "nvme" | "drivetemp" => ("storage", text(device.join("model"))),
         s if board_zone(s)
             || [
@@ -644,6 +645,28 @@ pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Gro
                 }
             } else {
                 g.sensors.extend(rows);
+            }
+        }
+        if matches!(chip.as_str(), "power_meter" | "acpi_power_meter") {
+            // The firmware's meter scope need not be the entire wall supply.
+            match text(path.join("power1_is_battery")).as_str() {
+                "1" => {
+                    g.kind = "supply";
+                    g.label = "ACPI battery meter".into();
+                }
+                "0" | "" => {
+                    g.kind = "system";
+                    g.label = "System".into();
+                    g.detail = "ACPI power meter".into();
+                    for r in &mut g.sensors {
+                        if matches!(r.id.as_str(), "power1_average" | "power1_input")
+                            && r.label == "power1"
+                        {
+                            r.label = "ACPI meter power".into();
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         bus.estimates(&chip, &mut g.sensors);

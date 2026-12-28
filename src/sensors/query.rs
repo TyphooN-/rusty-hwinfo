@@ -8,6 +8,7 @@ pub(super) enum Query {
     Firmware,
     Tsc,
     Nvidia,
+    NvidiaPower,
 }
 
 impl Query {
@@ -22,6 +23,14 @@ impl Query {
                 "/usr/bin/nvidia-smi",
                 &[
                     "--query-gpu=pci.bus_id,name,power.draw,power.limit,temperature.gpu,utilization.gpu,utilization.memory,clocks.current.graphics,clocks.current.memory,fan.speed,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                65_536,
+            ),
+            Self::NvidiaPower => (
+                "/usr/bin/nvidia-smi",
+                &[
+                    "--query-gpu=pci.bus_id,power.draw.instant,power.draw.average",
                     "--format=csv,noheader,nounits",
                 ],
                 65_536,

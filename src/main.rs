@@ -19,7 +19,11 @@ Usage: rusty-hwinfo [--memory | --modules | --cpu | --graphics] [--once | --json
   -V, --version  Print version
 
 1 Electrical  2 Temperature  3 All sensors  4 Memory  5 CPU  6 Graphics
-Tab Cycle     ? Help         Q Quit";
+Tab Cycle     ? Help         Q Quit
+
+Missing protected power or clocks? Check omarchy-hwinfo-rapl.timer.
+On x86-64 Arch, run ./install.sh --sampler-only from the rusty-hwinfo checkout.
+Power limits are not measured watts. A dash means no reading, not zero.";
 
 fn report(json: bool, view: View) -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());

@@ -25,7 +25,48 @@ fn rapl() -> &'static regex::Regex {
     re!(r"^(intel-rapl(?:-mmio|-tpmi)?|amd-rapl):[0-9a-f]{1,8}$")
 }
 
-fn parse(data: &[u8], now: u64) -> Option<Record> {
+fn valid_identity(zone: &str, label: &str, domains: bool) -> bool {
+    if !domains {
+        return rapl().is_match(zone) && package().is_match(label);
+    }
+    let (Some((parent, child)), Some((socket, kind))) =
+        (zone.rsplit_once(':'), label.rsplit_once('/'))
+    else {
+        return false;
+    };
+    rapl().is_match(parent)
+        && re!(r"^[0-9a-f]{1,8}$").is_match(child)
+        && package().is_match(socket)
+        && matches!(kind, "core" | "dram")
+}
+
+// Only admit real immediate children of a recognized package. Zone numbers
+// are not physical socket numbers, so compare both names and the full path.
+fn service_identity(root: &Path, path: &Path, raw: &str) -> Option<(bool, String)> {
+    let domains = matches!(raw, "core" | "dram");
+    let parent = if domains { path.parent()? } else { path };
+    let id = name(parent);
+    let controller = rapl().captures(id)?;
+    if parent
+        != root
+            .join("devices/virtual/powercap")
+            .join(&controller[1])
+            .join(id)
+    {
+        return None;
+    }
+    let label = if domains {
+        if name(path).rsplit_once(':')?.0 != id {
+            return None;
+        }
+        format!("{}/{raw}", text(parent.join("name")))
+    } else {
+        raw.to_owned()
+    };
+    valid_identity(name(path), &label, domains).then_some((domains, label))
+}
+
+fn parse(data: &[u8], now: u64, domains: bool) -> Option<Record> {
     let record: Record = service::parse(data, &["zones"])?;
     if !service::fresh(record.version, record.sampled_ms, now, service::SENSOR_AGE)
         || record.zones.len() > 32
@@ -35,8 +76,7 @@ fn parse(data: &[u8], now: u64) -> Option<Record> {
     let mut seen = HashSet::new();
     for z in &record.zones {
         if !seen.insert(&z.zone)
-            || !rapl().is_match(&z.zone)
-            || !package().is_match(&z.name)
+            || !valid_identity(&z.zone, &z.name, domains)
             || !(0.0..=10000.0).contains(&z.watts)
             || (z.watts * 10.0).fract() != 0.0
         {
@@ -45,9 +85,14 @@ fn parse(data: &[u8], now: u64) -> Option<Record> {
     }
     Some(record)
 }
-fn cache() -> Option<Record> {
-    let data = service::read(Path::new("/"), "power.json")?;
-    parse(&data, service::now_ms())
+fn cache(domains: bool) -> Option<Record> {
+    let file = if domains {
+        "domains.json"
+    } else {
+        "power.json"
+    };
+    let data = service::read(Path::new("/"), file)?;
+    parse(&data, service::now_ms(), domains)
 }
 
 pub(super) struct Counter {
@@ -119,7 +164,8 @@ fn zones(root: &Path) -> Vec<PathBuf> {
 pub(super) fn collect(root: &Path, previous: &mut HashMap<PathBuf, Counter>) -> Vec<Group> {
     let mut groups: HashMap<String, Group> = HashMap::new();
     let mut next = HashMap::new();
-    let cached = std::cell::LazyCell::new(cache);
+    let cached = std::cell::LazyCell::new(|| cache(false));
+    let cached_domains = std::cell::LazyCell::new(|| cache(true));
     for path in zones(root) {
         let zone = name(&path);
         let raw = clean(&text(path.join("name")));
@@ -194,23 +240,28 @@ pub(super) fn collect(root: &Path, previous: &mut HashMap<PathBuf, Counter>) -> 
                     next.insert(path.clone(), counter);
                     result
                 }
-                Err("denied")
-                    if root == Path::new("/sys")
-                        && pkg.is_some()
-                        && rapl().captures(zone).is_some_and(|m| {
-                            path == root.join("devices/virtual/powercap").join(&m[1]).join(zone)
-                        }) =>
-                {
-                    method = "rapl_service";
-                    source = "omarchy-hwinfo-rapl";
-                    cached
-                        .as_ref()
-                        .and_then(|r| {
-                            let z = r.zones.iter().find(|z| z.zone == zone && z.name == raw)?;
-                            stamp = Some(r.sampled_ms);
-                            Some(z.watts)
-                        })
-                        .ok_or("sampler_unavailable")
+                Err("denied") if root == Path::new("/sys") => {
+                    if let Some((domains, identity)) = service_identity(root, &path, &raw) {
+                        method = "rapl_service";
+                        source = "omarchy-hwinfo-rapl";
+                        let record = if domains {
+                            cached_domains.as_ref()
+                        } else {
+                            cached.as_ref()
+                        };
+                        record
+                            .and_then(|r| {
+                                let z = r
+                                    .zones
+                                    .iter()
+                                    .find(|z| z.zone == zone && z.name == identity)?;
+                                stamp = Some(r.sampled_ms);
+                                Some(z.watts)
+                            })
+                            .ok_or("sampler_unavailable")
+                    } else {
+                        Err("denied")
+                    }
                 }
                 Err(reason) => Err(reason),
                 _ => Err("unavailable"),
@@ -251,6 +302,19 @@ pub(super) fn collect(root: &Path, previous: &mut HashMap<PathBuf, Counter>) -> 
         }
     }
     *previous = next;
+    let parents: HashMap<_, _> = groups
+        .iter()
+        .filter(|(_, g)| g.label.starts_with("CPU package "))
+        .map(|(k, g)| (k.clone(), g.label.clone()))
+        .collect();
+    for (key, g) in &mut groups {
+        if matches!(g.kind, "memory" | "gpu")
+            && let Some((parent, _)) = key.rsplit_once(':')
+            && let Some(label) = parents.get(parent)
+        {
+            g.detail = format!("{label} · {}", g.detail);
+        }
+    }
     groups
         .into_values()
         .filter(|g| !g.sensors.is_empty())
@@ -351,7 +415,16 @@ pub(super) fn add_totals(groups: &mut Vec<Group>) {
         let row = &mut groups[i].sensors[j];
         row.label = title.to_owned();
         row.source = format!("Platform (PSys) · {}", row.source);
-    } else if !packages.is_empty() && gpu_row.is_some() {
+    } else if !packages.is_empty()
+        && gpu_row.is_some()
+        && !groups.iter().any(|g| {
+            g.kind == "system"
+                && g.id.starts_with("hwmon:")
+                && g.sensors
+                    .iter()
+                    .any(|r| r.kind == Kind::Power && r.value.is_some_and(|w| w >= 0.))
+        })
+    {
         let cpu: Reading = packages.values().map(|v| v.value).sum();
         let source = format!("CPU × {} + GPU × {}", packages.len(), gpus.len());
         let estimate = cpu.and_then(|c| gpu.map(|v| c + v));
@@ -395,6 +468,24 @@ mod tests {
         assert!(b.watts(&a).is_err());
     }
     #[test]
+    fn domains_are_not_packages_or_untrusted_children() {
+        let doc=br#"{"version":1,"sampled_ms":1000,"zones":[{"zone":"intel-rapl:1:0","name":"package-0/core","watts":12.5}]}"#;
+        assert!(parse(doc, 2000, false).is_none());
+        let rec = parse(doc, 2000, true).unwrap();
+        assert_eq!(rec.zones[0].watts, 12.5);
+        assert!(parse(doc, 9001, true).is_none());
+        let text = std::str::from_utf8(doc).unwrap();
+        for bad in [
+            text.replace("core", "gpu"),
+            text.replace("package-0/", ""),
+            text.replace("1:0", "1:0:a"),
+            text.replace("1:0", "1"),
+            text.replace("12.5", "12.51"),
+        ] {
+            assert!(parse(bad.as_bytes(), 2000, true).is_none());
+        }
+    }
+    #[test]
     fn snapshots_are_bounded_unique_and_fresh() {
         let entry = r#"{"zone":"intel-rapl:a","name":"package-1","watts":52}"#;
         let doc = |s: &str| format!(r#"{{"version":1,"sampled_ms":5000,"zones":[{s}]}}"#);
@@ -406,11 +497,11 @@ mod tests {
             ("10000.0", 10000.0),
         ] {
             let sample = data.replace("52", reading);
-            let record = parse(sample.as_bytes(), 13000).expect("valid package watts");
+            let record = parse(sample.as_bytes(), 13000, false).expect("valid package watts");
             assert_eq!(record.zones[0].watts, expected);
         }
         for now in [4999, 13001] {
-            assert!(parse(data.as_bytes(), now).is_none());
+            assert!(parse(data.as_bytes(), now, false).is_none());
         }
         for bad in [
             doc(&format!("{entry},{entry}")),
@@ -425,7 +516,7 @@ mod tests {
             data.replace("52", r#"5,"watts":5"#),
             format!("{data}{}", " ".repeat(16384)),
         ] {
-            assert!(parse(bad.as_bytes(), 6000).is_none());
+            assert!(parse(bad.as_bytes(), 6000, false).is_none());
         }
     }
 }

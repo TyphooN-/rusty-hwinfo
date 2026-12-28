@@ -143,6 +143,129 @@ fn clocks(
     rows.into_values().collect()
 }
 
+// coretemp uses logical die numbers on some kernels. Only pair a full,
+// one-to-one mapping with agreeing socket, die and Package id values.
+fn socket_temperatures(groups: &[Group], domains: &BTreeSet<(u32, u32)>) -> HashMap<u32, usize> {
+    let mut devices = HashMap::new();
+    for (i, g) in groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.id.starts_with("hwmon:coretemp:"))
+    {
+        let ids: Vec<_> = g
+            .sensors
+            .iter()
+            .filter(|r| r.kind == Kind::Temperature)
+            .filter_map(|r| {
+                re!(r"^Package id ([0-9]{1,6})$").captures(&r.label)?[1]
+                    .parse::<u32>()
+                    .ok()
+            })
+            .collect();
+        let [socket] = ids.as_slice() else {
+            return HashMap::new();
+        };
+        if !domains.contains(&(*socket, *socket)) || devices.insert(*socket, i).is_some() {
+            return HashMap::new();
+        }
+    }
+    if devices.len() != domains.len() {
+        devices.clear();
+    }
+    devices
+}
+
+fn split_sockets(
+    c: &Collector,
+    groups: &mut Vec<Group>,
+    topology: &HashMap<u32, Core>,
+    frequencies: &mut Vec<Sensor>,
+) {
+    let domains = topology
+        .values()
+        .map(|&(s, d, _)| (s, d))
+        .collect::<BTreeSet<_>>();
+    let sockets = domains.iter().map(|&(s, _)| s).collect::<BTreeSet<_>>();
+    if sockets.len() < 2 || sockets.len() != domains.len() {
+        return;
+    }
+    let devices = socket_temperatures(groups, &domains);
+    let mut pending = std::mem::take(frequencies)
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
+        .collect::<HashMap<_, _>>();
+    for (socket, die) in domains {
+        let title = format!("CPU package {socket}");
+        let mut matching = groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.kind == "cpu_power" && g.label == title)
+            .map(|(i, _)| i);
+        let first = matching.next();
+        if matching.next().is_some() {
+            continue;
+        }
+        let i = first.unwrap_or_else(|| {
+            groups.push(Group::new("", "cpu", &title, ""));
+            groups.len() - 1
+        });
+        let cores = topology
+            .values()
+            .filter(|&&(s, _, _)| s == socket)
+            .map(|&(_, _, n)| n)
+            .collect::<BTreeSet<_>>();
+        let mut thermal = HashMap::new();
+        if let Some(&index) = devices.get(&socket) {
+            for r in &groups[index].sensors {
+                if r.kind == Kind::Temperature
+                    && let Some(m) = re!(r"^Core ([0-9]{1,6})$").captures(&r.label)
+                {
+                    let id = m[1].parse::<u32>().expect("bounded core id");
+                    if !cores.contains(&id)
+                        || thermal.insert(id, format!("coretemp/{}", r.id)).is_some()
+                    {
+                        thermal.clear();
+                        break;
+                    }
+                }
+            }
+            if !thermal.is_empty() {
+                let rows = std::mem::take(&mut groups[index].sensors);
+                groups[i].sensors.extend(rows.into_iter().map(|mut r| {
+                    r.id = format!("coretemp/{}", r.id);
+                    r
+                }));
+            }
+        }
+        let pkg = &mut groups[i];
+        pkg.id = format!("cpu:package:{socket}");
+        pkg.kind = "cpu";
+        if !c.cpu.is_empty() {
+            pkg.label = clean(&format!("{title} · {}", c.cpu));
+        }
+        let mut details = vec![pkg.detail.as_str()];
+        if !thermal.is_empty() {
+            details.push("coretemp");
+        }
+        for core in cores {
+            if let Some(mut row) = pending.remove(&format!("cpufreq:{socket}:{die}:{core}")) {
+                if !details.contains(&"CPUFreq") {
+                    details.push("CPUFreq");
+                }
+                row.label = format!("Core {core} frequency");
+                row.core_temp_id = thermal.remove(&core);
+                pkg.sensors.push(row);
+            }
+        }
+        if let Some(row) = pending.remove(&format!("clock:ring:{socket}:{die}")) {
+            pkg.sensors.push(row);
+        }
+        details.retain(|d| !d.is_empty());
+        pkg.detail = clean(&details.join(" · "));
+    }
+    frequencies.extend(pending.into_values());
+}
+
 pub(super) fn combine(c: &Collector, groups: &mut Vec<Group>) {
     let base = c.root.join("devices/system/cpu");
     let present = cpus(&text(base.join("present"))).unwrap_or_default();
@@ -259,6 +382,9 @@ pub(super) fn combine(c: &Collector, groups: &mut Vec<Group>) {
     }
     let mut frequencies = c.clocks.read(&c.root, &topology);
     frequencies.extend(clocks(&c.root, &topology, one_die, &thermal));
+    if combined.is_none() && topology.len() == present.len() {
+        split_sockets(c, groups, &topology, &mut frequencies);
+    }
     if !frequencies.is_empty() {
         if let Some(i) = combined {
             groups[i].sensors.extend(frequencies);
@@ -271,12 +397,22 @@ pub(super) fn combine(c: &Collector, groups: &mut Vec<Group>) {
                 } else {
                     &c.cpu
                 },
-                if frequencies.iter().any(|r| r.id.starts_with("cpuinfo:")) {
+                if frequencies.iter().all(|r| r.id.starts_with("clock:")) {
+                    "Package clocks"
+                } else if frequencies.iter().any(|r| r.id.starts_with("cpuinfo:")) {
                     "/proc/cpuinfo"
                 } else {
                     "CPUFreq"
                 },
             );
+            if sockets.len() > 1
+                && !sockets.contains(&None)
+                && frequencies.len() == 1
+                && frequencies[0].id == "clock:base"
+            {
+                g.label = "CPU reference clock".into();
+                g.detail = "TSC-derived".into();
+            }
             g.sensors = frequencies;
             groups.push(g);
         }

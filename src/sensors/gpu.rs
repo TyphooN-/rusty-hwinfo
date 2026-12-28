@@ -33,11 +33,11 @@ fn brand(vendor: &str) -> &'static str {
 }
 
 // Query order is fixed in query.rs. An NVML index is not a persistent device ID.
-fn nvidia_cards(csv: &str) -> BTreeMap<String, [&str; 12]> {
+fn nvidia_cards<const N: usize>(csv: &str) -> BTreeMap<String, [&str; N]> {
     let mut cards = BTreeMap::new();
     let mut seen = HashSet::new();
     for line in csv.lines() {
-        let Ok(fields): Result<[&str; 12], _> = line
+        let Ok(fields): Result<[&str; N], _> = line
             .split(',')
             .map(str::trim)
             .collect::<Vec<_>>()
@@ -74,6 +74,50 @@ fn vram(g: &mut Group, used: f64, total: f64, source: &str) {
     }
 }
 
+fn nvidia_value(raw: &str, lo: f64, hi: f64) -> Option<f64> {
+    if !re!(r"^-?[0-9]{1,12}(?:\.[0-9]{1,9})?$").is_match(raw) {
+        return None;
+    }
+    raw.parse::<f64>().ok().filter(|v| (lo..=hi).contains(v))
+}
+
+// Keep optional fields out of the primary query: older drivers reject the
+// entire query if any field is unknown. Never create devices from this reply.
+fn extra_nvidia_draw(c: &mut Collector, groups: &mut [Group], missing: &[(String, usize, usize)]) {
+    use std::time::{Duration, Instant};
+    let Some(query) = c.nvidia_power_query else {
+        return;
+    };
+    if missing.is_empty() || Instant::now() < c.next_power_probe {
+        return;
+    }
+    let csv = query().unwrap_or_default();
+    let cards = nvidia_cards::<3>(&csv);
+    let mut found = false;
+    for (id, i, j) in missing {
+        let Some(fields) = cards.get(id) else {
+            continue;
+        };
+        for (raw, source, method) in [
+            (fields[1], "nvidia-smi/power.draw.instant", "reading"),
+            (fields[2], "nvidia-smi/power.draw.average", "driver_avg"),
+        ] {
+            if let Some(watts) = nvidia_value(raw, 0., 10000.) {
+                let row = &mut groups[*i].sensors[*j];
+                row.value = Some(watts);
+                row.source = source.into();
+                row.method = method;
+                row.status = "";
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        c.next_power_probe = Instant::now() + Duration::from_secs(60);
+    }
+}
+
 fn nvidia(g: &mut Group, fields: &[&str; 12], known: &HashSet<String>) {
     let name = clean(fields[1]);
     if !name.is_empty() && name != "N/A" {
@@ -83,13 +127,7 @@ fn nvidia(g: &mut Group, fields: &[&str; 12], known: &HashSet<String>) {
             clean(&format!("NVIDIA {name}"))
         };
     }
-    let value = |i: usize, lo: f64, hi: f64| {
-        let raw = fields[i];
-        if !re!(r"^-?[0-9]{1,12}(?:\.[0-9]{1,9})?$").is_match(raw) {
-            return None;
-        }
-        raw.parse::<f64>().ok().filter(|v| (lo..=hi).contains(v))
-    };
+    let value = |i: usize, lo, hi| nvidia_value(fields[i], lo, hi);
     let measurements = [
         (
             "power.draw",
@@ -322,7 +360,7 @@ struct Adapter {
     card: Option<PathBuf>,
 }
 
-pub(super) fn collect(c: &Collector, groups: &mut Vec<Group>) {
+pub(super) fn collect(c: &mut Collector, groups: &mut Vec<Group>) {
     let root = &c.root;
     platform(root, groups);
     let mut devices = BTreeMap::<String, Adapter>::new();
@@ -374,7 +412,8 @@ pub(super) fn collect(c: &Collector, groups: &mut Vec<Group>) {
         .filter(|_| !devices.values().any(|d| d.asleep && d.vendor == "0x10de"))
         .and_then(|query| query())
         .unwrap_or_default();
-    let smi = nvidia_cards(&csv);
+    let smi = nvidia_cards::<12>(&csv);
+    let mut missing = Vec::new();
     for id in smi.keys().filter(|k| !blocked.contains(*k)) {
         let d = devices.entry(id.clone()).or_default();
         if d.vendor.is_empty() {
@@ -394,8 +433,17 @@ pub(super) fn collect(c: &Collector, groups: &mut Vec<Group>) {
         let mut model = format!("{} GPU", brand(&d.vendor));
         if !d.device.as_os_str().is_empty() {
             let code = text(d.device.join("device")).to_ascii_lowercase();
-            if re!(r"^0x[0-9a-f]{4}$").is_match(&code) {
-                model.push_str(&format!(" {code}"));
+            match (d.vendor.as_str(), code.as_str()) {
+                ("0x102b", "0x0530") => model = "Matrox G200EV".into(),
+                ("0x102b", "0x0532") => model = "Matrox G200eW".into(),
+                ("0x102b", "0x0533") => model = "Matrox G200EH".into(),
+                ("0x102b", "0x0534") => model = "Matrox G200eR2".into(),
+                ("0x102b", "0x0536") => model = "Matrox G200eW3".into(),
+                ("0x102b", "0x0538") => model = "Matrox G200eH3".into(),
+                (_, code) if re!(r"^0x[0-9a-f]{4}$").is_match(code) => {
+                    model.push_str(&format!(" {code}"))
+                }
+                _ => (),
             }
         }
         let index = groups.iter().position(|g| g.id == key).unwrap_or_else(|| {
@@ -419,6 +467,13 @@ pub(super) fn collect(c: &Collector, groups: &mut Vec<Group>) {
                 "0x10de" => {
                     if let Some(fields) = card {
                         nvidia(g, fields, &known);
+                        if let Some(j) = g
+                            .sensors
+                            .iter()
+                            .position(|r| r.id == "nvidia/power.draw" && r.value.is_none())
+                        {
+                            missing.push((id.clone(), index, j));
+                        }
                     } else if !smi.is_empty()
                         && !["power1_input", "power1_average", "energy1_input"]
                             .iter()
@@ -451,4 +506,5 @@ pub(super) fn collect(c: &Collector, groups: &mut Vec<Group>) {
             ));
         }
     }
+    extra_nvidia_draw(c, groups, &missing);
 }

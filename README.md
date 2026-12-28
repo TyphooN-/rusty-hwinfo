@@ -6,18 +6,30 @@ check which memory modules the firmware reports. The collectors and terminal
 interface are written in Rust. No desktop, Python runtime or Omarchy installation
 is required.
 
-## Build and run
+## Install and run
 
 Use a recent stable Rust toolchain with Cargo on Linux. Run as your normal user.
 
 ```sh
 git clone https://github.com/TyphooN-/rusty-hwinfo.git
 cd rusty-hwinfo
-cargo build --locked --release
-./target/release/rusty-hwinfo
+./install.sh
+rusty-hwinfo
 ```
 
-To put the command in your Cargo bin directory, run `cargo install --locked --path .`.
+Already cloned? Run `git pull --ff-only` and rerun `./install.sh` to update
+the installed binary. It uses `cargo install --locked --path .` with an
+explicit install root: `CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then
+`~/.cargo`. The script prints the installed path and a PATH command if needed.
+With the default location, you can also run `~/.cargo/bin/rusty-hwinfo`.
+
+The default install needs no sudo and installs no service. For protected CPU
+power on an x86-64 Arch server, use `./install.sh --with-sampler` instead,
+or `./install.sh --sampler-only` if the app is already installed. See
+[requirements and timer verification](#missing-sensors-or-package-watts).
+To build without installing, run `cargo build --locked --release` and then
+`./target/release/rusty-hwinfo`.
+
 The TUI works over SSH with a UTF-8 terminal. At 80×24 it shows four value
 columns; wider terminals add source hints. Narrow terminals hide history columns
 first. Set `NO_COLOR=1` for monochrome output.
@@ -106,6 +118,11 @@ no readings here. It has no unit and is never treated as zero watts.
   leaves PCI discovery and native sensors intact. To avoid waking a sleeping
   NVIDIA GPU, the all-card query is skipped while one is runtime-suspended.
   Nouveau uses the kernel's sensor interfaces; it does not require NVIDIA tools.
+  If both hwmon and `power.draw` lack a reading, a separate query tries
+  `power.draw.instant` then `power.draw.average` for that PCI address. The
+  collector waits a minute before retrying if neither field returns a usable
+  reading on any missing card. A working temperature sensor or a power limit
+  does not mean the GPU reports actual watts.
 - **AMD and Intel graphics:** AMDGPU can report GPU and memory-controller load
   and VRAM use in addition to `hwmon` readings. Intel i915 and Xe can report
   actual GT clocks via DRM. GPU `devfreq` clocks on platforms such as Mali
@@ -139,7 +156,10 @@ only what the hardware, drivers and current user allow.
   input or driver average, a `hwmon` energy delta on energy-only devices, or
   NVIDIA `power.draw`. Duplicate PCI channels count once.
   **Total System Power Draw** uses a readable RAPL platform (PSys) meter when
-  available. Otherwise **~** marks a CPU package + GPU estimate, not wall power. It
+  available. An [ACPI meter](https://docs.kernel.org/hwmon/acpi_power_meter.html)
+  not marked as a battery appears under **System**. Its scope depends on the
+  firmware, so it is not labeled as wall power or added to any other reading.
+  Without either reading, **~** marks a CPU package + GPU estimate. It
   excludes other loads such as drives, fans and PSU losses. Integrated GPU and
   package telemetry can overlap. No estimate is shown without both kinds of input;
   a missing sample makes the affected sum unavailable, not zero. Min, Max and Avg
@@ -148,7 +168,9 @@ only what the hardware, drivers and current user allow.
   never a configured maximum. A scaling frequency may reflect a requested state.
   SMT siblings share a physical-core row when topology is available. Policies
   spanning cores are marked shared. Unknown mappings stay separate rather than
-  attaching a frequency to the wrong temperature or socket.
+  attaching a frequency to the wrong temperature or socket. On multi-socket
+  hosts, package IDs distinguish identical CPUs. Pairing requires unambiguous
+  socket, die and local core IDs, which need not be consecutive.
 - **Base and ring clocks:** on supported Intel family 6 models from Sandy
   Bridge through Broadwell, `bus_clock` is the measured TSC rate divided by
   the nominal multiplier. Only the exact MS-7883 rev. 1.0 board uses 1/32 MHz
@@ -190,11 +212,32 @@ energy counter is denied, the app can read a fresh, matching snapshot from the
 optional [Omarchy RAPL sampler][sampler] at `/run/omarchy-hwinfo/power.json`.
 Package power is displayed to one decimal place, like GPU power. Sampler 1.6.0
 and later supplies tenths; older whole-watt samples still work and show `.0`.
+From sampler 1.9.0, `domains.json` also covers protected `core` and `dram`
+children, matched by zone, parent package and domain. These can overlap
+package power and are not additional terms in the system total.
 The same optional runtime directory can supply `clocks.json` for TSC and
 permission-denied die ratios, and `memory.json` for controller data. Power
 and clocks expire after 8 seconds; memory expires after 150 seconds. Readers
 check boot time, exact version-1 schemas, bounds, owner and permissions. They
 reject symlinks, future timestamps, duplicate keys and partial records.
+
+On a headless x86-64 Arch host with systemd 253+, `base-devel`, `git`, `jq`
+and `sudo`, run these **from this rusty-hwinfo checkout** on the monitored
+machine as your regular user. Sampler-only mode does not require Cargo.
+
+```bash
+./install.sh --sampler-only
+systemctl is-active omarchy-hwinfo-rapl.timer
+```
+
+Both sampler options fetch a [pinned omarchy-hwinfo revision][readers] from
+GitHub in a temporary directory, verify the commit ID, and use its headless
+installer. No second checkout is needed. The installer builds the Arch
+package locally, asks for administrator approval to install it and enables
+only the power/clock timer. It does not require Omarchy, register
+a widget or enable or disable the memory timer. Allow a few seconds for
+`/run/omarchy-hwinfo/` to receive fresh samples. The timer cannot create
+power domains the kernel does not expose.
 
 Rust can also work without those services. It reads fixed PCI configuration
 words only for recognized Intel functions, rechecking the ID on the opened
@@ -213,6 +256,7 @@ stays unavailable.
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked
+bash tests/install.sh
 ```
 
 Tests include synthetic sysfs trees, power-counter resets and wraps, DDR4/XMP
@@ -229,4 +273,5 @@ newer Omarchy collector. This independent project is not affiliated with HWiNFO.
 
 [origin]: https://github.com/TyphooN-/omarchy-hwinfo/tree/e29f1f6460072ffbaa9b492861372731931d8d28
 [profile]: https://github.com/TyphooN-/omarchy-hwinfo/blob/e29f1f6460072ffbaa9b492861372731931d8d28/docs/ms-7883-voltage-profile.md
-[sampler]: https://github.com/TyphooN-/omarchy-hwinfo/blob/e29f1f6460072ffbaa9b492861372731931d8d28/docs/cpu-package-power.md
+[sampler]: https://github.com/TyphooN-/omarchy-hwinfo/blob/main/docs/cpu-package-power.md
+[readers]: https://github.com/TyphooN-/omarchy-hwinfo/tree/e24e55423a52b0a14f171e0f3302cafa7b610764

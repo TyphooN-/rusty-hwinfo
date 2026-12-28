@@ -177,6 +177,8 @@ mod supply;
 pub struct Collector {
     cpu: String,
     nvidia_query: Option<fn() -> Option<String>>,
+    nvidia_power_query: Option<fn() -> Option<String>>,
+    next_power_probe: std::time::Instant,
     clocks: clocks::Platform,
     amd: std::collections::HashMap<String, String>,
     root: PathBuf,
@@ -189,14 +191,20 @@ impl Collector {
     }
     fn at(system: &Path) -> Self {
         let (cpu, clocks) = clocks::Platform::detect(system);
+        let smi = system == Path::new("/") && Path::new("/usr/bin/nvidia-smi").is_file();
         Self {
             root: system.join("sys"),
-            nvidia_query: if system == Path::new("/") && Path::new("/usr/bin/nvidia-smi").is_file()
-            {
+            nvidia_query: if smi {
                 Some(|| query::Query::Nvidia.output())
             } else {
                 None
             },
+            nvidia_power_query: if smi {
+                Some(|| query::Query::NvidiaPower.output())
+            } else {
+                None
+            },
+            next_power_probe: std::time::Instant::now(),
             cpu,
             clocks,
             amd: if system == Path::new("/") {
