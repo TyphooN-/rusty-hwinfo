@@ -5,12 +5,12 @@ unset CDPATH
 
 usage() {
   printf '%s\n' 'Usage: ./install.sh [--with-sampler | --sampler-only]' \
-    'Default: install rusty-hwinfo in your Cargo bin directory without sudo.' \
-    '--with-sampler  Install the app, then the optional power and clock sampler.' \
-    '--sampler-only  Install just the sampler, without Cargo or a desktop.' \
+    'Default: install rusty-hwinfo and hwinfo-bmc in your Cargo bin directory without sudo.' \
+    '--with-sampler  Install the app and optional power, clock and memory readers.' \
+    '--sampler-only  Install only the readers, without Cargo or a desktop.' \
     'Sampler: x86-64 Arch Linux, systemd 253+, base-devel, git, jq and sudo.' \
     'It fetches pinned sources from GitHub and asks for approval to install the' \
-    'system package and enable omarchy-hwinfo-rapl.timer. Run as a regular user.'
+    'system package and enable its power and memory timers. Run as a regular user.'
 }
 
 fail() { printf 'rusty-hwinfo install: %s\n' "$*" >&2; exit 1; }
@@ -32,7 +32,8 @@ install_app() {
   cargo install --locked --path "$source" --root "$prefix"
   bin=$prefix/bin/rusty-hwinfo
   "$bin" --version
-  printf 'Installed %s\n' "$bin"
+  "$prefix/bin/hwinfo-bmc" --help >/dev/null
+  printf 'Installed %s\n' "$bin" "$prefix/bin/hwinfo-bmc"
   if [[ $(command -v rusty-hwinfo || true) != "$bin" ]]; then
     printf 'To use this build in your current shell: export PATH=%q:"$PATH"\n' "$prefix/bin"
   fi
@@ -57,7 +58,20 @@ install_sampler() (
   fetched=$(git -C "$work" rev-parse --verify 'FETCH_HEAD^{commit}')
   [[ $fetched == "$commit" ]] || fail 'unexpected sampler revision'
   git -C "$work" archive "$commit" -- install.sh manifest.json packaging LICENSE | tar -x -C "$work"
-  bash "$work/install.sh" --sampler-only
+  if grep -q -- '--readers-only' "$work/install.sh"; then
+    bash "$work/install.sh" --readers-only
+  else
+    # The pinned 1.9 installer ships both readers but enables only RAPL.
+    printf '%s\n' 'Also enabling the memory timer to share controller settings locally on supported Xeons.'
+    bash "$work/install.sh" --sampler-only
+    memory=omarchy-hwinfo-memory.timer
+    sudo -- /usr/bin/systemctl enable --now "$memory"
+    systemctl is-enabled --quiet "$memory"
+    if ! systemctl is-active --quiet "$memory"; then
+      # An unmatched PCI layout intentionally skips this unit.
+      [[ $(systemctl show --property=ConditionResult --value "$memory") == no ]] || fail 'memory timer inactive'
+    fi
+  fi
 )
 
 case ${1-} in

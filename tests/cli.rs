@@ -43,7 +43,12 @@ fn modules_describe_active_and_stored_timings_separately() {
         .unwrap();
     assert!(run.status.success() && run.stderr.is_empty());
     let text = String::from_utf8(run.stdout).unwrap();
-    assert!(text.contains("Active DDR4") && text.contains("Stored SPD"));
+    assert!(
+        (text.contains("CL-tRCD-tRP-tRAS")
+            || text.contains("CL-tRCD(R/W)-tRP-tRAS")
+            || text.contains("timings unavailable"))
+            && text.contains("Stored SPD")
+    );
     assert!(!text.contains("not live timings"));
 }
 fn cli(args: &[&str]) -> String {
@@ -66,12 +71,21 @@ fn memory_alias_preserves_the_flat_inventory_document() {
         assert!(data.get(field).is_some());
     }
     let text = cli(&["--memory", "--once"]);
-    assert!(text.contains("Active DDR4") && text.contains("Stored SPD"));
+    assert!(
+        (text.contains("CL-tRCD-tRP-tRAS")
+            || text.contains("CL-tRCD(R/W)-tRP-tRAS")
+            || text.contains("timings unavailable"))
+            && text.contains("Stored SPD")
+    );
 }
 #[test]
 fn device_reports_and_help_use_six_views() {
     let help = cli(&["--help"]);
+    assert!(help.contains("DDR1–DDR5") && help.contains("corefreq-cli -M"));
     for key in [
+        "AMD K8",
+        "Intel 845",
+        "hwinfo-bmc --help",
         "4 Memory",
         "5 CPU",
         "6 Graphics",

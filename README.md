@@ -18,13 +18,13 @@ rusty-hwinfo
 ```
 
 Already cloned? Run `git pull --ff-only` and rerun `./install.sh` to update
-the installed binary. It uses `cargo install --locked --path .` with an
+both `rusty-hwinfo` and the optional `hwinfo-bmc` sampler. The script uses `cargo install --locked --path .` with an
 explicit install root: `CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then
 `~/.cargo`. The script prints the installed path and a PATH command if needed.
 With the default location, you can also run `~/.cargo/bin/rusty-hwinfo`.
 
 The default install needs no sudo and installs no service. For protected CPU
-power on an x86-64 Arch server, use `./install.sh --with-sampler` instead,
+power and supported Xeon E5 v4 timings on an x86-64 Arch server, use `./install.sh --with-sampler` instead,
 or `./install.sh --sampler-only` if the app is already installed. See
 [requirements and timer verification](#missing-sensors-or-package-watts).
 To build without installing, run `cargo build --locked --release` and then
@@ -41,8 +41,8 @@ first. Set `NO_COLOR=1` for monochrome output.
 | `1` | **Electrical** — watts, voltages, current, VID requests, power limits and CPU frequencies |
 | `2` | **Temperature** — thermal sensors only |
 | `3` | **All sensors** — every device, including boards, drives, batteries and power supplies. Matched physical core clocks appear beside their temperatures. |
-| `4` | **Memory** — live DRAM sensors, active DDR4 controller timings where supported, firmware inventory and stored SPD profiles in one scrollable view |
-| `5` | **CPU** — all CPU and CPU power groups, with the same core clock and temperature pairing as All sensors |
+| `4` | **Memory** — live DRAM sensors, active controller timings where supported, firmware inventory and stored SPD profiles in one scrollable view |
+| `5` | **CPU** — processor identity, topology and cache layout per socket, then live sensors with paired core clocks and temperatures |
 | `6` | **Graphics** — every GPU group, including GPU memory, clocks, fans, temperatures, power and limits |
 
 - `Tab` / `Shift+Tab` or `←` / `→` cycle views. `↑` / `↓` or `k` / `j` select a row. Use `PgUp`, `PgDn`, `Home` and `End` to jump.
@@ -56,12 +56,18 @@ zero. Statistics exclude missing samples, limits and negotiated contracts. A
 repeated service timestamp counts once. A sensor that disappears or changes
 source, method or scope starts a new history.
 
+The CPU view reads `/proc/cpuinfo` and Linux topology and cache attributes.
+It shows the model name, vendor, family/model/stepping, microcode, selected
+instruction sets and online dies, cores and threads when available. Each
+cache size is **per instance**. Counts exclude duplicate entries on threads
+sharing the same cache. Different cache layouts are listed separately.
+
 ## Snapshots and scripts
 
 ```sh
 rusty-hwinfo --once             # all sensor rows, plain text
 rusty-hwinfo --memory --once    # DRAM readings and memory inventory
-rusty-hwinfo --cpu --once       # CPU and power domains
+rusty-hwinfo --cpu --once       # CPU details, caches and live readings
 rusty-hwinfo --graphics --json  # GPU groups only
 rusty-hwinfo --json             # one sensor snapshot
 rusty-hwinfo --modules --json   # inventory only, same as --memory --json
@@ -76,7 +82,9 @@ has its own `system` group in Electrical, All sensors and the full snapshot.
 
 With no terminal on stdin or stdout, or with `TERM=dumb`, plain text is the
 default. `--json` emits one JSON object and exits. Sensor output has `groups`
-and `truncated`. Each group contains `sensors` with a `label`, `kind`, `value`,
+and `truncated`. Full and CPU snapshots also include `cpuPackages` when
+available. Each socket’s `caches` entries give `level`, `type`, `count`,
+`sizeKiB`, `ways`, `lineBytes` and `sharedThreads`. Each group contains `sensors` with a `label`, `kind`, `value`,
 `source`, `method` and `status`. A missing value is `null`. Units by kind:
 `power` and `limit` in W, `voltage` and `vid` in V, `current` in A, `temperature`
 in °C, `clock` and `cpu_clock` in MHz, `fan` in RPM and `percent` in %.
@@ -91,10 +99,13 @@ object; Rust returns them directly, without a wrapper. `controller` contains:
   when other channels decoded successfully.
 - `grade`: the DDR4 speed grade used for checks, or `null`. `scrambling` is
   `true`, `false` or `null` (unknown, mixed or incomplete state).
-- `sets`: each entry groups `channels` with identical `timings` (34 cycle
-  counts), `chips` (the MR0 values for `tWR` and `tRTP`) and `below` (only
-  timings below the minimum, mapped to the required cycles). For example,
+- `sets`: each entry groups `channels` with matching `timings`, `chips`,
+  `below` and optional `modes`. Available fields depend on the source. Native
+  E5 v4 DDR4 has 34 controller counts, MR0 `tWR` and `tRTP` in `chips`, and
+  `below` maps timings below the minimum to the required cycles. For example,
   `timings.tRRD = 4` and `below.tRRD = 5` display as `tRRD=4/5`.
+- `source` and `type` identify the `amd_k8`, `intel_845`, `xeon_ddr3`,
+  `amd_umc` and `corefreq` layouts. Native E5 v4 keeps its original JSON shape.
 
 Reports can contain device names, part numbers and bus locations. Check them
 before sharing. The program does not export DIMM serial numbers, register
@@ -132,12 +143,20 @@ no readings here. It has no unit and is never treated as zero watts.
   counters, and CPU or SoC thermal zones are supported where exposed. Without
   CPUFreq policies, a reported MHz value from `/proc/cpuinfo` is for a logical
   CPU, not a measured physical-core clock. This is common in virtual machines.
-- **Motherboards:** The sensor chip and kernel driver determine coverage, not a
-  board-brand whitelist. Examples include Nuvoton, ITE, Winbond, Fintek, ASUS,
-  Gigabyte, MSI, ASRock and server or laptop controllers (including Dell, HP,
-  Lenovo and Apple). Firmware can identify a board even without sensor drivers.
-  Explicit CPU and DRAM channels move to their device groups; unknown voltage
-  inputs stay raw. A supported brand does not imply a calibrated board layout.
+- **Motherboards:** Open **All sensors** (`3`) for board and chipset identity,
+  voltages, VRM temperatures, fan RPM and any other channels Linux exposes.
+  ASUS ROG/TUF, Gigabyte/AORUS, MSI, ASRock, EVGA, BIOSTAR and other boards
+  use the same driver-based discovery. It covers modern and legacy Nuvoton,
+  ITE, Winbond, Fintek and µGuru layouts, vendor firmware interfaces and
+  selected onboard PMBus regulators. See the [manufacturer and driver
+  matrix](docs/decisions/0001-motherboard-sensors.md) for examples and limits.
+  An unlisted brand can work without a profile.
+- **Missing or ambiguous readings:** Check CPU (`5`) for labeled CPU rails and
+  Memory (`4`) for DRAM/VDIMM and DIMM temperatures. Socket, fan and VRM
+  thermistors stay with the board. `VIN5` is a raw pin, not necessarily +5 V.
+  Disabled or faulted channels do not enter statistics; a real 0 RPM does.
+  If only the board name appears, Linux has not exposed a usable board sensor
+  to this user. Running the monitor as root cannot supply a wiring diagram.
 
 No driver is loaded and no hardware permissions are changed by the collector.
 The [Linux sensor ABI](https://docs.kernel.org/hwmon/sysfs-interface.html) and
@@ -189,10 +208,18 @@ only what the hardware, drivers and current user allow.
   supplies cached firmware properties such as capacity, ranks, configured rate,
   maximum rate and configured voltage. A DDR clock equivalent is half the
   configured transfer rate, not a live measurement. Part-number manufacturer
-  matches are labeled. Separately, already-bound `ee1004` and `spd5118` drivers
-  may expose readable DDR4 or DDR5 EEPROMs. Supported layouts with valid base
-  CRCs yield JEDEC timings and, for DDR4, supported XMP 2.0 profiles. They do
-  not identify the active profile. Bus addresses are not slot numbers.
+  matches are labeled. Already-bound `eeprom`, `at24` (named `spd`), `ee1004`
+  and `spd5118` devices can supply DDR1–DDR5 SPD. Supported layouts include
+  JEDEC, DDR3 XMP 1.1–1.3, DDR4 XMP 2.0, DDR5 XMP 3.0 and EXPO 1.0, with
+  secondary timings when available. Neither a stored profile nor the configured
+  rate establishes live timings. Bus addresses are not slot numbers.
+- **Active DDR1:** selected AMD K8 nodes (direct or cached) and Intel 845
+  controllers (direct only). Half-cycle CAS is preserved. These are controller
+  settings, not per-DIMM readings. For DDR2 active timings see CoreFreq below.
+- **Active DDR3:** selected Xeon E5 v1/v2 controllers expose PCI timing
+  registers. The decoder handles each generation's refresh encoding and
+  reports only known fields for each controller. No DDR4 MR0 settings or
+  speed-grade checks are applied.
 - **Active DDR4:** on allowlisted Intel Xeon E5 v4 controllers, the Memory
   snapshot shows CL-tRCD-tRP-tRAS, command rate, the other controller timings
   in cycles and the separate chip settings. Channels are labeled by controller
@@ -203,6 +230,16 @@ only what the hardware, drivers and current user allow.
   through DDR4-3200 and the widest populated chips per channel (least
   restrictive x4 limits if unknown). Below-minimum values are comparisons,
   not a stability test. Press `R` in Memory to read a new snapshot.
+- **Other controllers:** if no native controller set decodes, the app tries
+  `/usr/lib/omarchy-hwinfo/umc-reader`, then `/usr/bin/corefreq-cli -M`. The
+  first reads AMD DDR4/DDR5 via an existing [ryzen_smu](https://github.com/brauliobo/ryzen_smu)
+  driver with unprivileged UMC read support. `UMC2:P1:CS0` identifies the
+  controller, active memory state and chip select. The second needs a running
+  CoreFreq daemon and access to its shared memory (some CLI versions open it
+  read-write even for reports). Recognized legacy, Intel and Zen tables cover
+  DDR2–DDR5 where the service provides them. Read and write delays, refresh,
+  turnarounds, PHY timings and mode flags vary by provider. The app never
+  merges reports from different sources or installs a kernel driver.
 
 ### Missing sensors or package watts?
 
@@ -227,20 +264,24 @@ machine as your regular user. Sampler-only mode does not require Cargo.
 
 ```bash
 ./install.sh --sampler-only
-systemctl is-active omarchy-hwinfo-rapl.timer
+systemctl is-enabled omarchy-hwinfo-rapl.timer omarchy-hwinfo-memory.timer
 ```
 
 Both sampler options fetch a [pinned omarchy-hwinfo revision][readers] from
-GitHub in a temporary directory, verify the commit ID, and use its headless
-installer. No second checkout is needed. The installer builds the Arch
-package locally, asks for administrator approval to install it and enables
-only the power/clock timer. It does not require Omarchy, register
-a widget or enable or disable the memory timer. Allow a few seconds for
-`/run/omarchy-hwinfo/` to receive fresh samples. The timer cannot create
-power domains the kernel does not expose.
+GitHub into a temporary directory and verify the commit ID. They build the
+Arch package locally, ask for administrator approval to install it and enable
+both timers without registering a widget. The memory timer is intentionally
+inactive without a candidate PCI layout. Neither timer is needed to read
+CPU identity and caches.
+
+The current pin supplies the **1.9.0** readers (Xeon E5 v4 memory). For
+protected E5 v1/v2 or K8 registers, or the AMD Zen helper, use the app-only install and
+`bash install.sh --readers-only` from a reviewed **omarchy-hwinfo 1.10.0**
+or newer checkout instead. The AMD helper runs only on demand and needs the
+compatible driver described above.
 
 Rust can also work without those services. It reads fixed PCI configuration
-words only for recognized Intel functions, rechecking the ID on the opened
+words only for recognized Intel and AMD functions, rechecking the ID on the opened
 file. For supported systems without a fresh clock record it can use the
 kernel's TSC calibration from a bounded, read-only `/usr/bin/dmesg` query.
 If the uncore driver is absent, Intel family 6 models 63, 79 and 86 with
@@ -250,6 +291,46 @@ start services, request privileges, change permissions, write hardware,
 load drivers or probe raw I²C buses. Without a readable source, the value
 stays unavailable.
 
+## Optional Dell iDRAC and Supermicro BMC readings
+
+`./install.sh` installs `hwinfo-bmc` next to the TUI. `hwinfo-bmc --help`
+lists the supported modes. The sampler is a separate executable, not a
+service or a prerequisite for using `rusty-hwinfo` over SSH.
+
+Use the interface the **management firmware** actually offers. A DDR1-era
+system may only have a local IPMI device or no controller at all. A newer
+PowerEdge or Supermicro board may offer IPMI 2.0, Redfish, or both. Neither
+application contacts a BMC automatically. Run **one** of these one-shot
+commands as the user running the monitor, never under sudo:
+
+```sh
+hwinfo-bmc local rack1
+hwinfo-bmc ipmi rack1 bmc.example.org observer "$HOME/.config/hwinfo/ipmi-password"
+hwinfo-bmc redfish rack1 bmc.example.org System.Embedded.1 "$HOME/.config/hwinfo/bmc.netrc"
+hwinfo-bmc redfish-sensors rack1 bmc.example.org 1 "$HOME/.config/hwinfo/bmc.netrc"
+```
+
+Replace the example host and chassis ID with an authorized target. `rack1`
+is a display alias; use a different one for each machine. Local IPMI needs
+`/usr/bin/ipmitool` and existing device access. Remote IPMI requires LAN+
+cipher 17 and a file containing the password. Redfish needs `/usr/bin/curl`,
+a trusted HTTPS certificate and a netrc entry for the exact host. Use a
+read-only account and a private regular file you own (mode `0600`, not a
+symlink). Never put a password on the command line. `redfish` reads Thermal
+and Power; `redfish-sensors` reads the chassis Sensors collection.
+
+Look for **BMC · rack1** in **All sensors**. The last successful publication
+replaces the previous target and expires after 120 seconds; rerun the sampler
+to refresh. IPMI and Redfish readings never enter local power totals. See
+[transport and cache limits](docs/decisions/0004-management-controllers.md).
+
+## Architecture decisions
+
+- [Motherboard identification, raw inputs and calibration](docs/decisions/0001-motherboard-sensors.md)
+- [Per-socket caches, clocks and power accounting](docs/decisions/0002-cpu-and-power.md)
+- [DDR1–DDR5 profiles, live timings and provider order](docs/decisions/0003-memory-timings.md)
+- [Local IPMI and optional out-of-band management](docs/decisions/0004-management-controllers.md)
+
 ## Development
 
 ```sh
@@ -257,10 +338,12 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked
 bash tests/install.sh
+cargo build --locked --bins
+bash tests/bmc.sh  # Bubblewrap; offline transport fixtures
 ```
 
-Tests include synthetic sysfs trees, power-counter resets and wraps, DDR4/XMP
-and DDR5 data, PCI and MSR fixtures, snapshot validation, sensor filtering
+Tests include synthetic sysfs trees, power-counter resets and wraps, CPU topology,
+DDR1–DDR5 SPD, XMP, EXPO, UMC and CoreFreq data, PCI and MSR fixtures, snapshot validation, sensor filtering
 and terminal layout. CLI tests also exercise
 read-only snapshots on the local machine without requiring specific hardware.
 

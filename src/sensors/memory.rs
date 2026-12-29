@@ -49,8 +49,30 @@ pub struct Profile {
     pub kind: &'static str,
     pub number: u32,
     pub rate: u32,
-    pub cycles: [u32; 4],
+    pub cycles: (ProfileCas, u32, u32, u32),
     pub mv: u32,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub secondary: BTreeMap<&'static str, u32>,
+}
+
+// Only CAS can be a half clock. Store twice CL, but keep whole counts integral on the wire.
+#[derive(Clone, Copy)]
+pub struct ProfileCas(u32);
+
+impl ProfileCas {
+    pub fn clocks(self) -> f64 {
+        f64::from(self.0) / 2.0
+    }
+}
+
+impl Serialize for ProfileCas {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.is_multiple_of(2) {
+            serializer.serialize_u32(self.0 / 2)
+        } else {
+            serializer.serialize_f64(self.clocks())
+        }
+    }
 }
 
 fn label(value: &str) -> String {
@@ -167,7 +189,13 @@ fn firmware(data: &str) -> Inventory {
 fn read_profiles(inv: &mut Inventory, root: &Path) {
     let mut seen = HashSet::new();
     let deadline = Instant::now() + Duration::from_secs(2);
-    for (driver, size) in [("ee1004", 512), ("spd5118", 1024)] {
+    for (driver, size) in [
+        ("eeprom", 256),
+        ("at24", 256),
+        ("ee1004", 512),
+        ("spd5118", 1024),
+    ] {
+        let expected = if driver == "at24" { "spd" } else { driver };
         for alias in entries(root.join("bus/i2c/drivers").join(driver)) {
             if seen.len() >= 64 {
                 return;
@@ -180,7 +208,7 @@ fn read_profiles(inv: &mut Inventory, root: &Path) {
                 continue;
             };
             if name(&device) != addr
-                || text(device.join("name")) != driver
+                || text(device.join("name")) != expected
                 || !seen.insert(addr.to_owned())
             {
                 continue;
@@ -203,6 +231,13 @@ fn inventory_at(system: &Path, properties: &str) -> Inventory {
     let mut inv = firmware(properties);
     read_profiles(&mut inv, &system.join("sys"));
     inv.controller = controller::collect(system, &inv.modules);
+    // Never mix controller samples or query the host for a synthetic root.
+    if inv.controller.sets.is_empty()
+        && system == Path::new("/")
+        && let Some(active) = controller::fallback(&inv.modules)
+    {
+        inv.controller = active;
+    }
     inv
 }
 

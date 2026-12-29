@@ -2,6 +2,7 @@ use super::*;
 use std::os::unix::fs::symlink;
 use tempfile::TempDir;
 
+mod bmc;
 mod clocks;
 mod vendors;
 

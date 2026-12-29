@@ -1,7 +1,59 @@
 //! CPUFreq policies describe logical CPUs; combine siblings only with complete identities.
 use super::*;
+pub(super) mod inventory;
 use std::collections::{BTreeSet, HashMap};
 pub(super) type Core = (u32, u32, u32); // socket, die, core
+
+// Keep the original brand for clock calibration. Use only one processor
+// record here so a missing field cannot come from another CPU.
+pub(super) fn identity(system: &Path, brand: String) -> String {
+    let mut data = Vec::new();
+    let Ok(file) = File::open(system.join("proc/cpuinfo")) else {
+        return brand;
+    };
+    if file.take(65_536).read_to_end(&mut data).is_err() {
+        return brand;
+    }
+    let info = String::from_utf8_lossy(&data);
+    let mut fields = HashMap::new();
+    for line in info.lines().take(128) {
+        let Some((key, value)) = line.split_once(':') else {
+            if line.trim().is_empty() && !fields.is_empty() {
+                break;
+            }
+            continue;
+        };
+        if fields.contains_key("vendor_id") && key.trim() == "processor" {
+            break;
+        }
+        fields.entry(key.trim()).or_insert(value.trim());
+    }
+    let vendor = fields.get("vendor_id").copied().unwrap_or_default();
+    let fallback = match vendor {
+        "GenuineIntel" => "Intel CPU",
+        "AuthenticAMD" => "AMD CPU",
+        _ => return brand,
+    };
+    let number = |key: &str, max: u16| {
+        let raw = fields.get(key)?;
+        if raw.len() > 3 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse::<u16>().ok().filter(|&v| v <= max)
+    };
+    let first = clean(fields.get("model name").copied().unwrap_or_default());
+    let (Some(family), Some(model)) = (number("cpu family", 270), number("model", 255)) else {
+        return first;
+    };
+    let mut suffix = format!(" · {vendor} family {family} model {model}");
+    if let Some(step) = number("stepping", 15) {
+        suffix.push_str(&format!(" stepping {step}"));
+    }
+    // Reserve the longest physical package prefix within the 120-char limit.
+    let brand = if first.is_empty() { fallback } else { &first };
+    let short: String = brand.chars().take(99 - suffix.chars().count()).collect();
+    format!("{}{suffix}", short.trim_end())
+}
 
 fn cpus(s: &str) -> Option<BTreeSet<u32>> {
     let mut ids = BTreeSet::new();

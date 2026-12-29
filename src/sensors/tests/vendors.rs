@@ -1,10 +1,216 @@
 use super::*;
 
+mod boards;
+
 fn pci(t: &Tree, slot: &str, vendor: &str, class: &str) -> PathBuf {
     t.put(
         &format!("bus/pci/devices/{slot}"),
         &[("vendor", vendor), ("device", "0x2684"), ("class", class)],
     )
+}
+
+#[test]
+fn platform_cpu_identity() {
+    let t = Tree::new();
+    t.put("devices/system/cpu", &[("present", "0")]);
+    t.put(
+        "devices/system/cpu/cpu0/topology",
+        &[
+            ("physical_package_id", "0"),
+            ("die_id", "0"),
+            ("core_id", "0"),
+        ],
+    );
+    t.put(
+        "class/hwmon/hwmon0",
+        &[("name", "coretemp"), ("temp1_input", "43000")],
+    );
+    for (vendor, family, model, brand) in [
+        ("GenuineIntel", 6, 15, "Intel Core 2 Duo E6600"),
+        ("AuthenticAMD", 15, 67, "AMD Athlon 64 X2"),
+        (
+            "GenuineIntel",
+            6,
+            62,
+            "Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz",
+        ),
+        ("AuthenticAMD", 23, 113, "AMD Ryzen 7 3700X"),
+        ("AuthenticAMD", 25, 97, "AMD Ryzen 9 7950X"),
+        (
+            "GenuineIntel",
+            6,
+            183,
+            "13th Gen Intel(R) Core(TM) i9-13900K",
+        ),
+    ] {
+        let info = format!(
+            "processor : 0\nvendor_id : {vendor}\ncpu family : {family}\nmodel : {model}\nmodel name : {brand}\nstepping : 4\n"
+        );
+        t.put("../proc", &[("cpuinfo", &info)]);
+        let groups = t.read();
+        assert_eq!(groups[0].sensors[0].value, Some(43.));
+        assert_eq!(
+            groups[0].label,
+            format!("{brand} · {vendor} family {family} model {model} stepping 4")
+        );
+        if model == 62 {
+            assert_eq!(groups[0].sensors[1].source, "TSC ÷ 27");
+        }
+    }
+}
+
+#[test]
+fn platform_cpu_missing_brand_and_incomplete_records() {
+    let t = Tree::new();
+    t.put(
+        "../proc",
+        &[(
+            "cpuinfo",
+            "vendor_id: AuthenticAMD\ncpu family: 26\nmodel: 68\nstepping: bad\n",
+        )],
+    );
+    assert_eq!(
+        t.read().first().map(|g| g.label.as_str()),
+        Some("AMD CPU · AuthenticAMD family 26 model 68")
+    );
+    t.put(
+        "../proc",
+        &[(
+            "cpuinfo",
+            "vendor_id: GenuineIntel\ncpu family: 6\nmodel name: Xeon\n\nmodel: 62\n",
+        )],
+    );
+    assert_eq!(t.read()[0].label, "Xeon");
+}
+
+#[test]
+fn platform_cpu_power_only_keeps_socket_and_model() {
+    let t = Tree::new();
+    t.put(
+        "../proc",
+        &[(
+            "cpuinfo",
+            "vendor_id: GenuineIntel\ncpu family: 6\nmodel: 62\nmodel name: Xeon E5\n",
+        )],
+    );
+    t.put(
+        "class/powercap/intel-rapl:0",
+        &[("name", "package-0"), ("power_uw", "40000000")],
+    );
+    let groups = t.read();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0].label,
+        "CPU package 0 · Xeon E5 · GenuineIntel family 6 model 62"
+    );
+}
+
+#[test]
+fn platform_board_chipset_and_host() {
+    let t = Tree::new();
+    t.put(
+        "class/dmi/id",
+        &[
+            ("sys_vendor", "Dell Inc."),
+            ("product_name", "PowerEdge R720"),
+        ],
+    );
+    for (slot, class, device) in [
+        ("00.0", "0x060000", "0x0e00"),
+        ("1f.0", "0x060100", "0x1d41"),
+        ("1f.3", "0x0c0500", "0x1d22"),
+    ] {
+        fs::write(
+            pci(&t, &format!("0000:00:{slot}"), "0x8086", class).join("device"),
+            device,
+        )
+        .unwrap();
+    }
+    let groups = t.read();
+    let board = &groups[0];
+    assert_eq!(
+        board.label,
+        "Dell Inc. PowerEdge R720 · Intel C600/X79 LPC [8086:1d41]"
+    );
+    assert!(board.detail.contains("Xeon E5 v2"));
+    assert!(board.detail.contains("[8086:0e00]"));
+    assert!(board.detail.contains("SMBus [8086:1d22]"));
+    assert_eq!(board.sensors[0].value, None);
+}
+
+#[test]
+fn platform_board_local_database_and_limits() {
+    let t = Tree::new();
+    t.put(
+        "class/dmi/id",
+        &[
+            ("board_vendor", "ASRock"),
+            ("board_name", &format!("X870 {}", "A".repeat(120))),
+        ],
+    );
+    t.put(
+        "class/hwmon/hwmon0",
+        &[("name", "it8688"), ("fan1_input", "810")],
+    );
+    fs::write(
+        pci(&t, "0000:00:00.0", "0x1022", "0x060000").join("device"),
+        "0x14d8",
+    )
+    .unwrap();
+    fs::write(
+        pci(&t, "0000:00:14.3", "0x1022", "0x060100").join("device"),
+        "0x790e",
+    )
+    .unwrap();
+    t.put("../usr/share/hwdata", &[("pci.ids", "1002  ATI\n\t790e  Wrong vendor\n1022  AMD\n\t14d8  Raphael/Granite Ridge Root Complex\n\t790e  FCH LPC Bridge\n\t\t790e 0001  Wrong board\n")]);
+    let groups = t.read();
+    let board = &groups[0];
+    assert!(board.label.starts_with("ASRock X870 "));
+    assert!(board.label.ends_with(" · AMD FCH LPC Bridge [1022:790e]"));
+    assert!(board.label.chars().count() <= 120);
+    assert_eq!(
+        board.detail,
+        "it8688 · AMD Raphael/Granite Ridge Root Complex [1022:14d8]"
+    );
+    assert_eq!(board.sensors[0].value, Some(810.));
+}
+
+#[test]
+fn platform_board_no_dmi_fallback() {
+    let t = Tree::new();
+    pci(&t, "0000:00:01.0", "0x8086", "0x060400");
+    fs::write(
+        pci(&t, "0000:00:02.0", "0x8086", "0x060100").join("device"),
+        "0x8d47bad",
+    )
+    .unwrap();
+    assert!(t.read().is_empty());
+    for (vendor, class, device, title) in [
+        ("8086", "060100", "27b8", "Intel ICH7 LPC"),
+        ("1002", "060100", "439d", "AMD SB7x0/SB8x0/SB9x0 LPC"),
+        ("8086", "060100", "8d47", "Intel C610/X99 LPC"),
+        ("8086", "060100", "7a04", "Intel Z790 eSPI"),
+        ("1022", "0c0500", "790b", "AMD FCH SMBus"),
+        (
+            "1022",
+            "060000",
+            "1480",
+            "AMD Starship/Matisse Root Complex",
+        ),
+        ("8086", "060000", "beef", "Intel host bridge"),
+    ] {
+        let dir = pci(
+            &t,
+            "0000:00:00.0",
+            &format!("0x{vendor}"),
+            &format!("0x{class}"),
+        );
+        fs::write(dir.join("device"), format!("0x{device}")).unwrap();
+        assert_eq!(
+            t.read().into_iter().map(|g| g.label).collect::<Vec<_>>(),
+            [format!("{title} [{vendor}:{device}]")]
+        );
+    }
 }
 
 #[test]
@@ -577,4 +783,105 @@ fn smi_only_malformed_conflicting_and_sleeping() {
             .iter()
             .all(|r| r.status == "sleeping")
     );
+}
+
+#[test]
+fn cpu_packages_deduplicate_smt_and_keep_socket_and_cache_geometry() {
+    let t = Tree::new();
+    t.put(
+        "devices/system/cpu",
+        &[("online", "0-3,8"), ("present", "0-3,8-9")],
+    );
+    t.put(
+        "../proc",
+        &[(
+            "cpuinfo",
+            concat!(
+                "processor : 0\nvendor_id : GenuineIntel\nmodel name : Xeon\ncpu family : 6\n",
+                "model : 79\nstepping : 1\nmicrocode : 0xb000040\nflags : sse2 avx avx2 junk\n\n",
+                "processor : 8\nvendor_id : AuthenticAMD\nmodel name : Ryzen\nmodel : 97\n"
+            ),
+        )],
+    );
+    for n in [0, 1, 2, 3, 8] {
+        let root = format!("devices/system/cpu/cpu{n}");
+        t.put(
+            &format!("{root}/topology"),
+            &[
+                ("physical_package_id", &(n / 8).to_string()),
+                ("die_id", "0"),
+                ("core_id", &(n / 2).to_string()),
+            ],
+        );
+        for (index, kind) in ["Data", "Instruction"].into_iter().enumerate() {
+            t.put(
+                &format!("{root}/cache/index{index}"),
+                &[
+                    ("type", kind),
+                    ("level", "1"),
+                    ("size", "32K"),
+                    ("ways_of_associativity", "8"),
+                    ("coherency_line_size", "64"),
+                    ("shared_cpu_list", &format!("{}-{}", n & !1, n | 1)),
+                ],
+            );
+        }
+        for (index, level, size, sharing) in [
+            (3, "3", "16M", if n == 8 { "8" } else { "0-3" }),
+            (4, "2", "2M", "0-3,8"),
+            (5, "2", "-1K", "0-3"),
+        ] {
+            t.put(
+                &format!("{root}/cache/index{index}"),
+                &[
+                    ("type", "Unified"),
+                    ("level", level),
+                    ("size", size),
+                    ("shared_cpu_list", sharing),
+                ],
+            );
+        }
+    }
+    let snapshot = Collector::at(t.0.path()).snapshot();
+    let data = serde_json::to_value(&snapshot).unwrap();
+    let first = &data["cpuPackages"][0];
+    assert_eq!(first["name"], "Xeon");
+    assert_eq!(
+        first["features"],
+        serde_json::json!(["SSE2", "AVX", "AVX2"])
+    );
+    assert_eq!(first["microcode"], "0xb000040");
+    assert_eq!(first["cores"], 2);
+    assert_eq!(first["threads"], 4);
+    assert_eq!(
+        first["caches"],
+        serde_json::json!([
+        {"level":1,"type":"Data","count":2,"sizeKiB":32,"ways":8,"lineBytes":64,"sharedThreads":2},
+        {"level":1,"type":"Instruction","count":2,"sizeKiB":32,"ways":8,"lineBytes":64,"sharedThreads":2},
+        {"level":3,"type":"Unified","count":1,"sizeKiB":16384,"ways":null,"lineBytes":null,"sharedThreads":4}])
+    );
+    let second = &data["cpuPackages"][1];
+    assert_eq!(second["name"], "Ryzen");
+    assert!(second["family"].is_null());
+    assert_eq!(second["caches"][0]["sharedThreads"], 1);
+    let mut model = crate::model::Model::default();
+    model.update(snapshot);
+    assert!(!crate::display::plain(&model).contains("L1 Data"));
+    model.view = crate::model::View::Cpu;
+    let plain = crate::display::plain(&model);
+    for part in [
+        "Socket 0",
+        "Socket 1",
+        "2 cores",
+        "4 threads",
+        "microcode 0xb000040",
+        "AVX2",
+        "L1 Data",
+        "2 × 32 KiB",
+        "8-way",
+        "64 B",
+        "16 MiB",
+    ] {
+        assert!(plain.contains(part), "missing {part}: {plain}");
+    }
 }

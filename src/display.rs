@@ -63,6 +63,7 @@ fn hint(r: &Sensor) -> String {
     }
     let mut description = match r.method {
         "raw" => "raw input",
+        "bmc" => "BMC reading",
         "driver_avg" => "driver average",
         "sum" => "GPU sum",
         "package_gpu" => "CPU + GPU estimate, not wall power",
@@ -283,20 +284,125 @@ fn wrap(lines: &mut Vec<Line>, text: &str, width: usize) {
         lines.push(Line::new(format!("    {part}"), Tone::Body));
     }
 }
+pub fn processors(model: &Model, width: usize) -> Vec<Line> {
+    let mut lines = Vec::new();
+    if model.view != View::Cpu {
+        return lines;
+    }
+    for p in &model.snapshot.cpu_packages {
+        let mut parts = vec![format!("Socket {}", p.socket)];
+        if let Some(n) = p.cores {
+            parts.push(format!("{n} core{}", if n == 1 { "" } else { "s" }));
+        }
+        parts.push(format!(
+            "{} thread{}",
+            p.threads,
+            if p.threads == 1 { "" } else { "s" }
+        ));
+        if let Some(n) = p.dies.filter(|&n| n > 1) {
+            parts.push(format!("{n} dies"));
+        }
+        let start = lines.len();
+        wrap(&mut lines, &parts.join(" · "), width);
+        for l in &mut lines[start..] {
+            l.tone = Tone::Device;
+        }
+        wrap(&mut lines, &p.name, width);
+        parts.clear();
+        if !p.vendor.is_empty() {
+            parts.push(p.vendor.to_owned());
+        }
+        for (key, n) in [
+            ("family", p.family),
+            ("model", p.model),
+            ("stepping", p.stepping),
+        ] {
+            if let Some(v) = n {
+                parts.push(format!("{key} {v}"));
+            }
+        }
+        if !p.microcode.is_empty() {
+            parts.push(format!("microcode {}", p.microcode));
+        }
+        wrap(&mut lines, &parts.join(" · "), width);
+        if !p.features.is_empty() {
+            wrap(
+                &mut lines,
+                &format!("Instructions: {}", p.features.join(" ")),
+                width,
+            );
+        }
+        for c in &p.caches {
+            let size = if c.size_kib.is_multiple_of(1024) {
+                format!("{} MiB", c.size_kib / 1024)
+            } else {
+                format!("{} KiB", c.size_kib)
+            };
+            parts.clear();
+            parts.push(format!("L{} {} {} × {size}", c.level, c.kind, c.count));
+            if let Some(n) = c.ways {
+                parts.push(format!("{n}-way"));
+            }
+            if let Some(n) = c.line_bytes {
+                parts.push(format!("{n} B line"));
+            }
+            if c.shared_threads > 1 {
+                parts.push(format!("shared by {} threads", c.shared_threads));
+            }
+            wrap(&mut lines, &parts.join(" · "), width);
+        }
+    }
+    for line in &mut lines {
+        line.detail = "CPU identification · /proc/cpuinfo and Linux CPU topology / cache".into();
+    }
+    lines
+}
+
 fn active_timings(lines: &mut Vec<Line>, inv: &Inventory, width: usize) {
     let controller = &inv.controller;
-    let message = match controller.status {
-        "unsupported" => "unsupported controller",
-        "sampler_unavailable" => "sampler unavailable",
-        "undecoded" => "no decoded channels",
-        _ => "CL-tRCD-tRP-tRAS",
+    let kind = inv.modules.first().map(|m| m.kind.as_str()).filter(|k| {
+        matches!(
+            *k,
+            "DDR"
+                | "DDR1"
+                | "DDR2"
+                | "DDR3"
+                | "DDR4"
+                | "DDR5"
+                | "LPDDR2"
+                | "LPDDR3"
+                | "LPDDR4"
+                | "LPDDR5"
+        ) && inv.modules.iter().all(|m| m.kind == *k)
+    });
+    let split = controller
+        .sets
+        .iter()
+        .any(|s| s.timings.contains_key("tRCD_RD"));
+    let title = if controller.status.is_empty() {
+        let sequence = if split {
+            "CL-tRCD(R/W)-tRP-tRAS"
+        } else {
+            "CL-tRCD-tRP-tRAS"
+        };
+        format!("Active {} · {sequence}", controller.kind.unwrap_or("DDR4"))
+    } else {
+        let why = match controller.status {
+            "sampler_unavailable" => "no recent sample",
+            "undecoded" => "no decoded channels",
+            _ => "no live source",
+        };
+        match kind {
+            Some(k) => format!("{k} · active timings unavailable · {why}"),
+            None => format!("Active timings unavailable · {why}"),
+        }
     };
     let tone = if controller.status.is_empty() {
         Tone::Current
     } else {
         Tone::Muted
     };
-    let mut heading = Line::new(format!("  Active DDR4 · {message}"), tone);
+    let mut heading = Line::new(format!("  {title}"), tone);
     heading.detail = "Controller snapshot · R to refresh".into();
     lines.push(heading);
     if matches!(controller.status, "unsupported" | "sampler_unavailable") {
@@ -307,7 +413,17 @@ fn active_timings(lines: &mut Vec<Line>, inv: &Inventory, width: usize) {
         Some(false) => "off",
         None => "unknown",
     };
-    let mut status = vec![format!("Scrambling {state}")];
+    let mut status = vec![];
+    match controller.source {
+        Some("corefreq") => status.push("CoreFreq".into()),
+        Some("amd_umc") => status.push("AMD UMC · ryzen_smu".into()),
+        Some("amd_k8") => status.push("AMD K8".into()),
+        Some("intel_845") => status.push("Intel 845".into()),
+        _ => {}
+    }
+    if controller.source.is_none() {
+        status.push(format!("Scrambling {state}"));
+    }
     if let Some(grade) = controller.grade {
         status.push(format!("DDR4-{grade} minima"));
     }
@@ -317,18 +433,28 @@ fn active_timings(lines: &mut Vec<Line>, inv: &Inventory, width: usize) {
     let first = lines.len();
     wrap(lines, &status.join(" · "), width);
     for set in &controller.sets {
-        let primary = set
-            .cycles()
-            .take(4)
-            .map(|(_, n)| n.to_string())
-            .collect::<Vec<_>>()
-            .join("-");
-        let chips = format!("MR0 tWR={} tRTP={}", set.chips["tWR"], set.chips["tRTP"]);
-        let title = format!(
-            "Channels {} · {primary} · CR={}T · {chips}",
-            set.channels.join(", "),
-            set.timings["CR"]
-        );
+        let t = &set.timings;
+        let rcd = if split {
+            let wr = t
+                .get("tRCD_WR")
+                .map_or_else(|| "—".to_owned(), u32::to_string);
+            format!("{}/{wr}", t["tRCD_RD"])
+        } else {
+            t["tRCD"].to_string()
+        };
+        let primary = format!("{}-{rcd}-{}-{}", set.cas(), t["tRP"], t["tRAS"]);
+        let label = if controller.kind == Some("DDR1") {
+            "PCI"
+        } else {
+            "Channels"
+        };
+        let mut title = format!("{label} {} · {primary}", set.channels.join(", "));
+        if let Some(cr) = set.timings.get("CR") {
+            title.push_str(&format!(" · CR={cr}T"));
+        }
+        if let (Some(wr), Some(rtp)) = (set.chips.get("tWR"), set.chips.get("tRTP")) {
+            title.push_str(&format!(" · MR0 tWR={wr} tRTP={rtp}"));
+        }
         let start = lines.len();
         wrap(lines, &title, width);
         for line in &mut lines[start..] {
@@ -336,11 +462,28 @@ fn active_timings(lines: &mut Vec<Line>, inv: &Inventory, width: usize) {
         }
         let cycles = set
             .cycles()
-            .skip(5)
+            .filter(|(name, _)| {
+                !matches!(
+                    *name,
+                    "CL" | "tRCD" | "tRCD_RD" | "tRCD_WR" | "tRP" | "tRAS" | "CR"
+                )
+            })
             .map(|(name, n)| format!("{name}={n}"))
             .collect::<Vec<_>>()
             .join(" ");
-        wrap(lines, &format!("Cycles: {cycles}"), width);
+        if !cycles.is_empty() {
+            wrap(lines, &format!("Cycles: {cycles}"), width);
+        }
+        if let Some(modes) = &set.modes
+            && !modes.is_empty()
+        {
+            let values = modes
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            wrap(lines, &format!("Modes: {values}"), width);
+        }
         if !set.below.is_empty() {
             let fast = set
                 .cycles()
@@ -355,7 +498,12 @@ fn active_timings(lines: &mut Vec<Line>, inv: &Inventory, width: usize) {
         }
     }
     for line in &mut lines[first..] {
-        line.detail = "Active timings in cycles · MR0: values programmed into the chips".into();
+        line.detail = if controller.source.is_none() {
+            "Active timings in cycles · MR0: values programmed into the chips"
+        } else {
+            "Active controller timings in cycles"
+        }
+        .into();
     }
 }
 
@@ -426,21 +574,36 @@ pub fn modules(inv: &Inventory, width: usize) -> Vec<Line> {
         line.detail = header;
         lines.push(line);
         for p in &d.profiles {
-            let [a, b, c, e] = p.cycles;
-            let name = if p.kind == "xmp" {
-                format!("XMP 2.0 #{}", p.number)
+            let (cas, rcd, rp, ras) = p.cycles;
+            let name = if p.kind == "expo" {
+                format!("EXPO #{}", p.number)
+            } else if p.kind == "xmp" {
+                let version = match d.kind {
+                    "DDR3" => "1.x",
+                    "DDR5" => "3.0",
+                    _ => "2.0",
+                };
+                format!("XMP {version} #{}", p.number)
             } else {
                 "JEDEC base".into()
             };
             wrap(
                 &mut lines,
                 &format!(
-                    "{name} · {} MT/s · {a}-{b}-{c}-{e} · {:.3} V",
+                    "{name} · {} MT/s · {}-{rcd}-{rp}-{ras} · {:.3} V",
                     p.rate,
+                    cas.clocks(),
                     f64::from(p.mv) / 1000.
                 ),
                 width,
             );
+            let extra = p
+                .secondary
+                .iter()
+                .map(|(key, clocks)| format!("{key}={clocks}"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            wrap(&mut lines, &extra, width);
         }
     }
     if inv.spd_unreadable > 0 {
@@ -453,6 +616,10 @@ pub fn modules(inv: &Inventory, width: usize) -> Vec<Line> {
 }
 pub fn plain(model: &Model) -> String {
     let mut report = format!("Rusty HWInfo · {}\n", model.view.title());
+    for line in processors(model, 256) {
+        report.push_str(&line.text);
+        report.push('\n');
+    }
     let mut groups = model.groups().peekable();
     if groups.peek().is_none() {
         report.push_str(match model.view {
@@ -551,7 +718,7 @@ mod tests {
             cpu.sensors.push(power);
             model.update(Snapshot {
                 groups: vec![cpu],
-                truncated: false,
+                ..Snapshot::default()
             });
         }
         for view in [View::Electrical, View::All, View::Cpu] {
@@ -585,7 +752,7 @@ mod tests {
         ));
         model.update(Snapshot {
             groups: vec![g],
-            truncated: false,
+            ..Snapshot::default()
         });
         for view in [View::Electrical, View::All, View::Cpu] {
             model.view = view;

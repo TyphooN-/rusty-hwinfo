@@ -244,7 +244,13 @@ impl Screen {
             frame.push(Line::new(heading, if caution { Warning } else { Current }));
         }
         frame.push(display::tabs(self.model.view, w));
-        self.lines = table.rows(&self.model);
+        self.lines = display::processors(&self.model, w);
+        let cpu_lines = self.lines.len();
+        let rows = table.rows(&self.model);
+        if cpu_lines > 0 && !rows.is_empty() {
+            self.lines.push(table.header());
+        }
+        self.lines.extend(rows);
         let sensor_lines = self.lines.len();
         if memory {
             if let Some(inv) = &self.inventory {
@@ -273,7 +279,9 @@ impl Screen {
             .min(self.cursor)
             .min(count.saturating_sub(self.page))
             .max((self.cursor + 1).saturating_sub(self.page));
-        frame.push(if memory && self.top >= sensor_lines {
+        frame.push(if cpu_lines > 0 && self.top <= cpu_lines {
+            Line::new(" Processor · Topology · Cache", Muted)
+        } else if memory && self.top >= sensor_lines {
             Line::new(" Controller · Firmware · Stored SPD", Muted)
         } else {
             table.header()
@@ -425,7 +433,7 @@ mod tests {
         }
         s.model.update(Snapshot {
             groups: vec![g],
-            truncated: false,
+            ..Snapshot::default()
         });
         for (width, height) in [(79, 24), (119, 40), (39, 9)] {
             key(&mut s, KeyCode::Home);
@@ -467,7 +475,11 @@ mod tests {
                 .any(|l| l.text.contains("Firmware module details unavailable"))
         );
         assert!(frame.iter().all(|l| !l.text.contains("LIVE")));
-        assert!(frame.iter().any(|l| l.text.contains("Active DDR4")));
+        assert!(
+            frame
+                .iter()
+                .any(|l| l.text.contains("Active timings unavailable"))
+        );
         assert!(frame.iter().all(|l| !l.text.contains("not live timings")));
         key(&mut s, KeyCode::Tab);
         assert!(s.frame(79, 24)[1].text.contains("[5 CPU]"));
@@ -499,7 +511,7 @@ mod tests {
                 device("gpu", "gpu", &[("PPT", Power), ("Fan", Fan)]),
                 device("board", "board", &[("Case", Fan)]),
             ],
-            truncated: false,
+            ..Snapshot::default()
         });
         for (tab, counts) in [
             ('1', "2 sensors  ·  2 groups"),
@@ -558,7 +570,7 @@ mod tests {
                 ),
                 device("board", "board", &[("Chassis fan", Fan)]),
             ],
-            truncated: false,
+            ..Snapshot::default()
         });
         key(&mut s, Char('5'));
         let frame = s.frame(79, 20);
@@ -613,7 +625,7 @@ mod tests {
                 ),
                 device("gpu", "gpu", &[("GPU memory", Kind::Temperature)]),
             ],
-            truncated: false,
+            ..Snapshot::default()
         });
         key(&mut s, Char('4'));
         let frame = s.frame(39, 9);
@@ -635,7 +647,7 @@ mod tests {
         assert!(
             frame
                 .iter()
-                .any(|l| l.text.starts_with('>') && l.text.contains("Active DDR4"))
+                .any(|l| l.text.starts_with('>') && l.text.contains("Active timings unavailable"))
         );
         key(&mut s, End);
         let frame = s.frame(39, 9);
@@ -650,6 +662,10 @@ mod tests {
         key(&mut s, Enter);
         s.frame(39, 9);
         assert!(!s.lines.iter().any(|l| l.text.contains("VDD")));
-        assert!(s.lines.iter().any(|l| l.text.contains("Active DDR4")));
+        assert!(
+            s.lines
+                .iter()
+                .any(|l| l.text.contains("Active timings unavailable"))
+        );
     }
 }

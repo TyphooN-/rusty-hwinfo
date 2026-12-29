@@ -73,6 +73,109 @@ pub(super) fn amd_names() -> HashMap<String, String> {
     map
 }
 
+// Match complete hwmon names, not vendor prefixes: coolers, PSUs and graphics
+// cards can carry the very same branding as the motherboard.
+#[rustfmt::skip]
+const BOARD_DRIVERS: &[&str] = &[
+    "asus", "asusec", "asus_ec_sensors", "asus_wmi", "asus_wmi_sensors", "asus_atk0110", "atk0110",
+    "asb100", "as99127f",
+    "asrock", "gigabyte_wmi", "msi_ec", "msi_wmi_platform", "abituguru", "abituguru3",
+    "dell_smm", "dell_smm_hwmon", "dell_ddv", "dell_wmi", "dell_wmi_ddv", "alienware_wmi",
+    "supermicro",
+    "ipmisensor", "ipmisensors", "ipmi_sensor", "ipmi_sensors",
+    "it87", "it87952", "nct6106", "nct6116", "nct6126", "nct6683", "nct6686", "nct6687", "nct6694",
+    "nct6775", "nct6776", "nct6779",
+    "nct6791", "nct6792", "nct6793", "nct6795", "nct6796", "nct6797", "nct6798", "nct6799",
+    "nct7904",
+    "w83627hf", "w83627thf", "w83697hf", "w83637hf", "w83687thf", "w83627ehf", "w83627dhg",
+    "w83627uhg", "w83667hg",
+    "w83781d", "w83782d", "w83783s", "w83791d", "w83792d", "w83793", "w83795", "w83795g",
+    "w83795adg",
+    "f71805f", "f71872f", "f71808e", "f71808a", "f71858fg", "f71862fg", "f71868a", "f71869",
+    "f71869a", "f71882fg",
+    "f71889fg", "f71889ed", "f71889a", "f8000", "f81768d", "f81865f", "f81866a",
+    "smsc47b397", "smsc47m1", "smsc47m2", "smsc47m192", "dme1737", "sch5027", "sch5127", "sch311x",
+    "sch5627", "sch5636", "theseus",
+    "pc87360", "pc87363", "pc87364", "pc87365", "pc87366", "pc87427", "via686a", "vt1211", "vt8231",
+    "sis5595", "intel_pch", "intel5500",
+    "fscpos", "fscher", "fscscy", "fschrc", "fschmd", "fschds", "fscsyl", "scylla", "ftsteutates",
+    "fujitsu",
+    "acer", "acer_wmi", "hp", "hp_wmi", "hp_wmi_sensors", "hp_smm", "hp_omen", "omen", "thinkpad",
+    "thinkstation", "ideapad",
+    "lenovo", "lenovo_ec", "lenovo_ec_sensors", "lenovo_wmi_other", "apple_smc", "applesmc",
+    "macsmc", "framework", "cros_ec", "cros_ec_hwmon",
+];
+// These monitors can also live on expansion cards or external adapters.
+#[rustfmt::skip]
+const SHARED_MONITORS: &[&str] = &[
+    "lm78", "lm79", "lm80", "lm81", "lm85", "lm85b", "lm85c", "lm87", "lm93", "lm94", "lm96000",
+    "lm96080", "ds1780",
+    "adm1024", "adm1025", "adm1026", "adm1027", "adm1029", "adm1030", "adm1031", "adm9240",
+    "asc7621", "asc7621a",
+    "adt7462", "adt7463", "adt7468", "adt7470", "adt7473", "adt7475", "adt7476", "adt7490",
+    "emc6d100", "emc6d101", "emc6d102", "emc6d103", "emc6d103s",
+    "gl518sm", "gl520sm", "nct7363", "nct7802", "w83l786ng", "f75373", "f75375", "f75387",
+];
+
+// Linux PMBus families, not product names: e.g. raa229004 binds to isl68137.
+#[rustfmt::skip]
+const VRM_DRIVERS: &[&str] = &[
+    "ir35221", "ir38064", "xdpe12284", "xdpe152c4", "isl68137",
+    "mp2856", "mp2975", "mp2888", "mp2891", "tps53679",
+];
+
+fn board_monitor(root: &Path, driver: &str, device: &Path, slot: &str) -> bool {
+    // MSI's DMI-matched onboard controller uses USB. Only the kernel knows
+    // the rail layout; the same USB product ID occurs on different boards.
+    if driver == "msi_mystic_light" {
+        return true;
+    }
+    // The NCT6694 is itself a USB multifunction Super I/O. Only accept
+    // its hwmon child, not an I2C peripheral downstream of the chip.
+    let mut parents = device.ancestors().take_while(|p| *p != root).map(name);
+    if parents.clone().any(|s| s == "power_supply") {
+        return false;
+    }
+    if parents.any(|s| re!(r"^usb[0-9]+$").is_match(s)) {
+        return driver == "nct6694"
+            && resolve(&device.join("driver"), root)
+                .is_some_and(|p| p == root.join("bus/platform/drivers/nct6694-hwmon"));
+    }
+    let mut bus = String::new();
+    if !slot.is_empty() {
+        let Some(parent) = device
+            .ancestors()
+            .take_while(|p| *p != root)
+            .find(|p| name(p) == slot)
+        else {
+            return false;
+        };
+        bus = text(parent.join("class")).to_ascii_lowercase();
+        if !re!(r"^0x(?:060[01]|0c05|1180|0880)[0-9a-f]{2}$").is_match(&bus) {
+            return false;
+        }
+    }
+    if BOARD_DRIVERS.contains(&driver)
+        || re!(r"^it8[67][0-9]{2}[ef]?$").is_match(driver)
+        || board_zone(driver)
+    {
+        return true;
+    }
+    if SHARED_MONITORS.contains(&driver) {
+        return bus.starts_with("0x0c05")
+            || device.parent() == Some(root.join("devices/platform").as_path());
+    }
+    // A vendor kernel may publish an unfamiliar name. Check the bound
+    // platform driver, never a substring of the device path or DMI.
+    resolve(&device.join("driver"), root).is_some_and(|bound| {
+        if bound.parent() == Some(root.join("bus/i2c/drivers").as_path()) {
+            return bus.starts_with("0x0c05") && VRM_DRIVERS.contains(&name(&bound));
+        }
+        bound.parent() == Some(root.join("bus/platform/drivers").as_path())
+            && BOARD_DRIVERS.contains(&name(&bound).replace('-', "_").as_str())
+    })
+}
+
 fn device_group(c: &Collector, chip: &str, device: &Path, board: &str) -> Group {
     let slot = device
         .ancestors()
@@ -154,61 +257,7 @@ fn device_group(c: &Collector, chip: &str, device: &Path, board: &str) -> Group 
         }
         "mpt2sas" | "mpt3sas" | "mpi3mr" => ("storage", "SAS controller".into()),
         "nvme" | "drivetemp" => ("storage", text(device.join("model"))),
-        s if board_zone(s)
-            || [
-                "nct",
-                "it86",
-                "it87",
-                "it88",
-                "it89",
-                "w83",
-                "wpc",
-                "f718",
-                "f753",
-                "sch56",
-                "sch31",
-                "smsc",
-                "dme17",
-                "asus",
-                "gigabyte",
-                "asrock",
-                "msi",
-                "biostar",
-                "evga",
-                "supermicro",
-                "dell_smm",
-                "dell_ddv",
-                "dell_wmi",
-                "thinkpad",
-                "thinkstation",
-                "lenovo",
-                "ideapad",
-                "hp_wmi",
-                "hp_smm",
-                "hp_omen",
-                "omen",
-                "apple_smc",
-                "applesmc",
-                "macsmc",
-                "framework",
-                "cros_ec",
-                "acer_wmi",
-                "fujitsu",
-                "fsc",
-                "scylla",
-                "intel_pch",
-                "pch_",
-                "ipmisensor",
-                "ipmi_",
-                "via686",
-                "sis5595",
-                "abit",
-            ]
-            .iter()
-            .any(|prefix| s.starts_with(prefix)) =>
-        {
-            ("board", board.to_owned())
-        }
+        s if board_monitor(&c.root, s, device, slot) => ("board", board.to_owned()),
         _ => ("other", String::new()),
     };
     Group::new(
@@ -320,7 +369,7 @@ fn board_name(root: &Path, dmi: &Path, vendor: &str, model: &str) -> String {
     // Do not use fallback DMI fields for the exact board calibration gate.
     let usable = |v: &str| {
         let label = clean(v);
-        match label.to_ascii_lowercase().as_str() {
+        match label.to_ascii_lowercase().replace('.', "").as_str() {
             ""
             | "unknown"
             | "undefined"
@@ -329,12 +378,14 @@ fn board_name(root: &Path, dmi: &Path, vendor: &str, model: &str) -> String {
             | "not available"
             | "none"
             | "n/a"
-            | "to be filled by o.e.m."
+            | "to be filled by oem"
             | "default string"
             | "system product name"
             | "base board product name"
             | "system manufacturer"
-            | "base board manufacturer" => None,
+            | "base board manufacturer"
+            | "baseboard product name"
+            | "baseboard manufacturer" => None,
             _ => Some(label),
         }
     };
@@ -344,6 +395,12 @@ fn board_name(root: &Path, dmi: &Path, vendor: &str, model: &str) -> String {
     let model = usable(model)
         .or_else(|| usable(&text(dmi.join("product_name"))))
         .unwrap_or_default();
+    if model
+        .to_ascii_lowercase()
+        .starts_with(&format!("{} ", vendor.to_ascii_lowercase()))
+    {
+        return model;
+    }
     let name = clean(&format!("{vendor} {model}"));
     if name.is_empty() {
         clean(&text(root.join("firmware/devicetree/base/model")))
@@ -425,33 +482,16 @@ fn thermal_zones(c: &Collector, board: &str, groups: &mut Vec<Group>) {
     }
 }
 
-pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> {
-    let root = &c.root;
-    let chips: BTreeMap<_, _> = entries(root.join("class/hwmon"))
-        .iter()
-        .filter(|p| re!(r"^hwmon[0-9]+$").is_match(name(p)))
-        .filter_map(|p| resolve(p, root))
-        .map(|p| {
-            let chip = text(p.join("name"));
-            (p, chip)
-        })
-        .collect();
-    let dmi = root.join("class/dmi/id");
-    let (vendor, model) = (text(dmi.join("board_vendor")), text(dmi.join("board_name")));
-    let board = board_name(root, &dmi, &vendor, &model);
-    let msi =
-        ms7883(&dmi, &vendor, &model) && chips.values().filter(|v| *v == "nct6792").count() == 1;
-    let mut groups = vec![];
-    let mut memory = Group::new("memory:dram", "memory", "Memory / DIMMs", "System DRAM");
-    let mut used = HashSet::new();
-    let mut next_energy = HashMap::new();
-    let mut cpu = Group::new(
-        "cpu:board",
-        "cpu",
-        if c.cpu.is_empty() { "CPU" } else { &c.cpu },
-        "Motherboard sensors",
-    );
-    for (path, chip) in chips {
+// Index by the directory owning the ABI to coalesce class aliases.
+fn hwmon_devices(root: &Path) -> BTreeMap<PathBuf, (String, PathBuf)> {
+    let mut chips = BTreeMap::new();
+    for entry in entries(root.join("class/hwmon")) {
+        if !re!(r"^hwmon[0-9]+$").is_match(name(&entry)) {
+            continue;
+        }
+        let Some(path) = resolve(&entry, root) else {
+            continue;
+        };
         let Some(parent) = path.parent() else {
             continue;
         };
@@ -463,34 +503,91 @@ pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Gro
             parent
         };
         let device = resolve(&path.join("device"), root).unwrap_or_else(|| fallback.to_owned());
-        if chip.is_empty()
-            || device == *root
-            || !device.starts_with(root)
-            || supplies.contains(&device)
-        {
+        if device == root || !device.starts_with(root) {
             continue;
         }
-        let profile = msi
-            && chip == "nct6792"
-            && resolve(&device.join("driver"), root)
-                == Some(root.join("bus/platform/drivers/nct6775"));
+        // hwmon_device_register() leaves name and all readings on the physical
+        // device. Never mix those files into a named modern class device.
+        let attrs = if path.join("name").exists() {
+            path
+        } else {
+            device.clone()
+        };
+        let chip = text(attrs.join("name"));
+        if !chip.is_empty() {
+            chips.insert(attrs, (chip, device));
+        }
+    }
+    chips
+}
+
+pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Group> {
+    let root = &c.root;
+    let chips = hwmon_devices(root);
+    let dmi = root.join("class/dmi/id");
+    let (vendor, model) = (text(dmi.join("board_vendor")), text(dmi.join("board_name")));
+    let board = board_name(root, &dmi, &vendor, &model);
+    let msi = ms7883(&dmi, &vendor, &model)
+        && chips.values().filter(|(chip, _)| chip == "nct6792").count() == 1;
+    let mut groups = vec![];
+    let mut memory = Group::new("memory:dram", "memory", "Memory / DIMMs", "System DRAM");
+    let mut used = HashSet::new();
+    let mut next_energy = HashMap::new();
+    let mut cpu = Group::new(
+        "cpu:board",
+        "cpu",
+        if c.cpu.is_empty() { "CPU" } else { &c.cpu },
+        "Motherboard sensors",
+    );
+    for (path, (chip, device)) in chips {
+        if supplies.contains(&device) {
+            continue;
+        }
+        let exact_nct = chip == "nct6792";
         let chip = clean(&chip);
         let mut g = device_group(c, &chip, &device, &board);
+        let profile = msi
+            && exact_nct
+            && path != device
+            && g.kind == "board"
+            && resolve(&device.join("driver"), root)
+                == Some(root.join("bus/platform/drivers/nct6775"));
         if used.contains(&g.id) {
             g.id.push_str(&format!(":{}", name(&path)));
         }
         let sleeping = g.kind == "gpu" && gpu::sleeping(&device);
+        let files = entries(&path);
+        let flags: HashSet<_> = files
+            .iter()
+            .map(|p| name(p))
+            .filter(|k| k.ends_with("_enable") || k.ends_with("_fault"))
+            .collect();
         let read = |file: &str| {
             if sleeping {
-                Err("sleeping")
-            } else {
-                number(path.join(file))
+                return Err("sleeping");
             }
+            // Threshold alarms do not invalidate measurements. Faults and
+            // disabled channels do, including an apparently valid zero RPM.
+            if !flags.is_empty()
+                && let Some((stem, "input" | "average")) = file.split_once('_')
+            {
+                for (flag, healthy, reason) in [("enable", 1, "disabled"), ("fault", 0, "fault")] {
+                    let attr = format!("{stem}_{flag}");
+                    if flags.contains(attr.as_str()) {
+                        match number(path.join(attr))? {
+                            n if n == healthy => (),
+                            0 | 1 => return Err(reason),
+                            _ => return Err("unavailable"),
+                        }
+                    }
+                }
+            }
+            number(path.join(file))
         };
         let mut channels: BTreeMap<String, HashSet<String>> = BTreeMap::new();
         let mut counters = Vec::new();
-        for file in entries(&path) {
-            let key = name(&file);
+        for file in &files {
+            let key = name(file);
             if let Some(m) =
                 re!(r"^((?:in|curr|power|temp|fan|freq|humidity)[0-9]{1,3})_(input|average|cap)$")
                     .captures(key)
@@ -515,7 +612,7 @@ pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Gro
         // Cumulative microjoules; only substitute for missing power channels.
         if matches!(g.kind, "cpu" | "gpu" | "board") {
             for path in counters {
-                let file = name(&path);
+                let file = name(path);
                 let (stem, _) = file.split_once('_').unwrap();
                 let power = format!("power{}", &stem[6..]);
                 if channels
@@ -528,7 +625,7 @@ pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Gro
                     if raw < 0 {
                         return Err("unavailable");
                     }
-                    let (counter, watts) = power::Counter::hwmon(raw, c.hwmon_energy.get(&path));
+                    let (counter, watts) = power::Counter::hwmon(raw, c.hwmon_energy.get(path));
                     next_energy.insert(path.clone(), counter);
                     watts
                 });
@@ -553,8 +650,12 @@ pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Gro
             let title = if known.is_empty() { &stem } else { known };
             let dimm = kind == Temperature && matches!(chip.as_str(), "jc42" | "spd5118");
             let dram = g.kind == "board"
-                && re!(r"(?i-u)^(dram|dimm(s|[0-9]{1,3})?|ddr[2-5]?)($|[\s_:/-])")
-                    .is_match(&kernel);
+                && matches!(kind, Voltage | Current | Power | Temperature)
+                && (re!(r"(?i-u)^(dram|vdimm|dimm(s|[0-9]{1,3})?|ddr[1-5]?)($|[\s_:/-])")
+                    .is_match(&kernel)
+                    || (kind == Temperature
+                        && re!(r"^(?:(?:PECI|PCH) DIMM [0-3]|PCH_DIM[0-3]_TEMP)$")
+                            .is_match(&kernel)));
             let mut chosen = None;
             for mode in ["input", "average"] {
                 if !modes.contains(mode) {
@@ -565,7 +666,10 @@ pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Gro
                 if chosen.is_some() && raw.is_err() {
                     continue;
                 }
-                let method = if kind == Voltage && known.is_empty() {
+                let method = if kind == Voltage
+                    && (known.is_empty()
+                        || re!(r"(?i-u)^(?:(?:vin|in)[ _-]?|voltage #)[0-9]{1,3}$").is_match(known))
+                {
                     "raw"
                 } else if mode == "average" {
                     "driver_avg"
@@ -632,8 +736,11 @@ pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Gro
                     &format!("{chip}/{key}"),
                 ));
             }
-            let processor=g.kind=="board" && matches!(kind,Voltage|Power|Current|Temperature)
-                && re!(r"(?i-u)^(?:cpu[0-9]*(?:[ _-]+(?:core|vcore|soc|package|vccsa|vccio|sa|vddcr|die|temp|temperature|power|voltage|current))?|vcore|vddcr[ _-]cpu)(?:[ _-]+(?:voltage|current|power|temp|temperature))?$").is_match(&kernel);
+            let processor = g.kind == "board"
+                && matches!(kind, Voltage | Power | Current | Temperature)
+                && (re!(r"(?i-u)^(?:cpu[0-9]*(?:[ _-]+(?:core|vcore|soc|package|vccsa|vccio|sa|vddcr|die|temp|temperature|power|voltage|current))?|vcore|vddcr[ _-]cpu)(?:[ _-]+(?:voltage|current|power|temp|temperature))?$").is_match(&kernel)
+                    || (kind == Voltage && re!(r"(?i-u)^cpu[ _-]+(?:1p8|vddp|vddio|vtt(?: 1\.2v)?|vdda 2\.5v)(?: voltage)?$").is_match(&kernel))
+                    || (kind == Current && kernel.eq_ignore_ascii_case("CPU VRM Output Current")));
             if memory_row || processor {
                 if !rows.is_empty() {
                     used.insert(g.id.clone());

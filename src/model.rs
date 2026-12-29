@@ -229,7 +229,7 @@ mod tests {
         ];
         Snapshot {
             groups: vec![g],
-            truncated: false,
+            ..Snapshot::default()
         }
     }
     #[test]

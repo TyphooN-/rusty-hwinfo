@@ -66,7 +66,21 @@ struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
         let t = Self(tempfile::tempdir().unwrap());
-        device(t.0.path(), "0000:ff:14.0", "0x8086", "6fb0");
+        for (addr, id) in [
+            ("ff:14.0", "6fb0"),
+            ("ff:14.1", "6fb1"),
+            ("ff:15.0", "6fb4"),
+            ("ff:17.0", "6fd0"),
+            ("ff:17.1", "6fd1"),
+            ("ff:18.1", "6fd5"),
+            ("7f:17.1", "6fd1"),
+            ("ff:13.2", "6faa"),
+            ("ff:13.3", "6fab"),
+            ("ff:16.2", "6f6a"),
+            ("ff:16.3", "6f6b"),
+        ] {
+            device(t.0.path(), &format!("0000:{addr}"), "0x8086", id);
+        }
         fs::create_dir_all(t.cache().parent().unwrap()).unwrap();
         t
     }
@@ -82,6 +96,24 @@ impl Fixture {
     }
     fn controller(&self, data: &str) -> Value {
         serde_json::to_value(self.inventory(data)).unwrap()["controller"].take()
+    }
+}
+
+#[test]
+fn ddr4_rejects_foreign_snapshot() {
+    let t = Fixture(tempfile::tempdir().unwrap());
+    fs::create_dir_all(t.cache().parent().unwrap()).unwrap();
+    device(t.0.path(), "0000:ff:14.0", "0x8086", "6fb0");
+    device(t.0.path(), "0000:ff:13.2", "0x8086", "6faa");
+    assert_eq!(t.read(&record(), 2400)["status"], "");
+    for (field, value) in [
+        ("/channels/0/bus", json!(127)),
+        ("/channels/0/device", json!("6fd0")),
+        ("/modules/0/device", json!("6fab")),
+    ] {
+        let mut doc = record();
+        *doc.pointer_mut(field).unwrap() = value;
+        assert_eq!(t.read(&doc, 2400)["status"], "sampler_unavailable");
     }
 }
 
@@ -279,7 +311,8 @@ fn malformed_or_untrusted_memory_snapshots_are_not_partially_accepted() {
 
 #[test]
 fn pci_identity_short_config_and_direct_precedence() {
-    let t = Fixture::new();
+    let t = Fixture(tempfile::tempdir().unwrap());
+    fs::create_dir_all(t.cache().parent().unwrap()).unwrap();
     let root = t.0.path();
     let timing = device(root, "0000:ff:14.0", "0x1022", "6fb0");
     let data = config(0x6fb0, &OFFSETS, &WORDS);
@@ -356,5 +389,188 @@ fn compact_modules_keep_active_cycles_chip_settings_and_minima_visible() {
             }
         }
         assert!(lines.iter().all(|l| l.text.width() <= width));
+    }
+}
+
+#[test]
+fn xeon_ddr3_direct_and_service_keep_buses_and_skip_empty_channels() {
+    let root = tempfile::tempdir().unwrap();
+    let system = root.path();
+    let props = properties(1333).replace("DDR4", "DDR3");
+    let words = [0xc1d329u32, 0x8a945355, 0x568a28];
+    let mut doc = json!({"version":1,"sampled_ms":service::now_ms(),"channels":[],"modules":[],"scrambling":[]});
+    let cache = system.join("run/omarchy-hwinfo/memory.json");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    for (bus, dev, id, tad, slot) in [
+        (127, "10.0", "0eb0", "0f.2", "0eaa"),
+        (255, "10.0", "0eb0", "0f.2", "0eaa"),
+        (255, "1e.0", "0ef0", "1d.2", "0e6a"),
+    ] {
+        device(system, &format!("0000:{bus:02x}:{dev}"), "0x8086", id);
+        device(system, &format!("0000:{bus:02x}:{tad}"), "0x8086", slot);
+        doc["channels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"bus":bus,"device":id,"registers":words}));
+        doc["modules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"bus":bus,"device":slot,"registers":[0x4000,0,0]}));
+    }
+    let save = |v: &Value| {
+        fs::write(&cache, v.to_string()).unwrap();
+        inventory_at(system, &props)
+    };
+    let inv = save(&doc);
+    assert_eq!(inv.controller.status, "");
+    let out = serde_json::to_value(&inv).unwrap();
+    assert_eq!(out["controller"]["source"], "xeon_ddr3");
+    let set = &out["controller"]["sets"][0];
+    assert_eq!(set["channels"], json!(["7f A", "ff A", "ff C"]));
+    assert_eq!(
+        set["timings"],
+        json!({"CL":9,"tRCD":9,"tRP":9,"tRAS":24,"tCWL":7,"CR":2,"tWR":10,"tRTP":5,"tWTR":5,"tRRD":5,"tFAW":20,"tCKE":3,"tRFC":173,"tREFI":5200,"tPRPDEN":2,"tWRRDSR":16})
+    );
+    assert_eq!(set["chips"], json!({}));
+    let text = crate::display::modules(&inv, 79)
+        .into_iter()
+        .map(|l| l.text)
+        .collect::<String>();
+    assert!(
+        text.contains("Active DDR3")
+            && text.contains("9-9-9-24")
+            && !text.contains("MR0")
+            && !text.contains("DDR4")
+    );
+    // Empty upper channel functions on two-HA parts don't add DIMMs.
+    device(system, "0000:ff:10.4", "0x8086", "0eb4");
+    device(system, "0000:ff:0f.4", "0x8086", "0eac");
+    doc["channels"]
+        .as_array_mut()
+        .unwrap()
+        .push(slots("0eb4", words));
+    doc["modules"]
+        .as_array_mut()
+        .unwrap()
+        .push(slots("0eac", [0; 3]));
+    assert_eq!(
+        save(&doc).controller.sets[0].channels,
+        ["7f A", "ff A", "ff C"]
+    );
+    doc["modules"][2]["registers"][0] = json!(0);
+    assert_eq!(save(&doc).controller.sets[0].channels, ["7f A", "ff A"]);
+    doc["channels"][0]["registers"] = json!([0, 0, 0]);
+    assert_eq!(save(&doc).controller.undecoded, 1);
+    doc["channels"][0]["registers"] = json!(WORDS);
+    assert_eq!(save(&doc).controller.status, "sampler_unavailable");
+    doc["channels"][0] = channel("6fb0");
+    assert_eq!(save(&doc).controller.status, "sampler_unavailable");
+}
+
+#[test]
+fn xeon_ddr3_extended_dclks_by_generation_and_function() {
+    let offsets = [
+        0x200, 0x204, 0x208, 0x20c, 0x210, 0x214, 0x218, 0x220, 0x23c, 0x240, 0x244,
+    ];
+    let mut words = [
+        0xc1d329u32,
+        0x8a945355,
+        0x578ff8d1,
+        0x6532126a,
+        0x983f,
+        0x5a568a28,
+        0x61007200,
+        0x4080,
+        0xfa70008,
+        0x25,
+        4,
+    ];
+    let mut expected = json!({
+        "CL":9,"tRCD":9,"tRP":9,"tRAS":24,"CR":2,"tCWL":9,"tRFC":173,"tREFI":5200,
+        "tWR":10,"tRTP":5,"tWTR":5,"tRRD":5,"tFAW":20,"tCKE":3,"tPRPDEN":2,
+        "tCCD":6,"tRDRDDR":6,"tRDRDDD":7,"tWRWRDR":8,"tWRWRDD":9,"tWRRDSR":16,
+        "tWRRDDR":15,"tWRRDDD":8,"tXP":3,"tXPDLL":10,"tCS_OE":6,"tODT_OE":5,
+        "OREFNI":63,"tREFIx9":46080,"tMOD":12,"tZQoper":256,"tXS":180,"tXSDLL":512
+    });
+    for (addr, id, tad, slot, count, label) in [
+        ("1e.0", 0x0ef0, "1d.2", 0x0e6a, 7, "C"),
+        ("10.0", 0x0eb0, "0f.2", 0x0eaa, 11, "A"),
+        ("10.4", 0x3cb4, "0f.2", 0x3caa, 11, "A"),
+    ] {
+        if id == 0x0eb0 {
+            for (name, n) in [
+                ("tZQCS", 64),
+                ("tZQCSperiod", 85196800),
+                ("tSTAB", 4007),
+                ("tMRD_RDIMM", 8),
+                ("tCKOFF", 5),
+                ("tMRD", 4),
+            ] {
+                expected[name] = json!(n);
+            }
+        } else if id == 0x3cb4 {
+            words[3] = 0x6532176a;
+            words[5] = 0x5a569450;
+            expected.as_object_mut().unwrap().remove("tPRPDEN");
+            expected["tCWL"] = json!(6);
+            expected["tWRRDDR"] = json!(7);
+            expected["tRDWRSR"] = json!(11);
+            expected["tRDWRDR"] = json!(9);
+            expected["tRDWRDD"] = json!(10);
+        }
+        let root = tempfile::tempdir().unwrap();
+        let t = Fixture(root);
+        let system = t.0.path();
+        let pci = |dev: &str, id: u16| {
+            device(
+                system,
+                &format!("0000:ff:{dev}"),
+                "0x8086",
+                &format!("{id:04x}"),
+            )
+        };
+        let c = pci(addr, id);
+        let d = pci(tad, slot);
+        fs::create_dir_all(t.cache().parent().unwrap()).unwrap();
+        let props = properties(1333).replace("DDR4", "DDR3");
+        let mut doc = json!({"version":1,"sampled_ms":service::now_ms(),"scrambling":[],
+            "channels":[{"bus":255,"device":format!("{id:04x}"),"registers":&words[..count]}],
+            "modules":[slots(&format!("{slot:04x}"), [0,0x4000,0])]});
+        fs::write(t.cache(), doc.to_string()).unwrap();
+        let serviced = t.controller(&props);
+        assert_eq!(serviced["status"], "");
+        assert_eq!(serviced["sets"][0]["channels"], json!([label]));
+        assert_eq!(serviced["sets"][0]["timings"], expected);
+        doc["channels"][0]["registers"] = json!(&words[..if count == 7 { 11 } else { 7 }]);
+        fs::write(t.cache(), doc.to_string()).unwrap();
+        assert_eq!(t.controller(&props)["status"], "sampler_unavailable");
+        fs::write(&d, config(slot, &[0x80, 0x84, 0x88], &[0, 0x4000, 0])).unwrap();
+        fs::write(&c, config(id, &offsets[..count], &words)).unwrap();
+        assert_eq!(t.controller(&props), serviced);
+        for (index, value) in [(2, u32::MAX), (0, 0xc1e529), (3, u32::MAX)] {
+            let mut bad = words;
+            bad[index] = value;
+            fs::write(&c, config(id, &offsets[..count], &bad)).unwrap();
+            assert_eq!(t.controller(&props)["status"], "undecoded");
+        }
+    }
+}
+
+#[test]
+fn inventory_heading_never_assumes_ddr4() {
+    let t = tempfile::tempdir().unwrap();
+    for kind in ["DDR2", "DDR3", "DDR5", "LPDDR5", "Unknown"] {
+        let inv = inventory_at(t.path(), &properties(1333).replace("DDR4", kind));
+        let text = crate::display::modules(&inv, 79)
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<String>();
+        assert!(
+            !text.contains("DDR4") && !text.contains("unsupported controller"),
+            "{text}"
+        );
+        if kind != "Unknown" {
+            assert!(text.contains(&format!("{kind} · active timings unavailable")));
+        }
     }
 }

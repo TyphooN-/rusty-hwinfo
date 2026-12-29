@@ -21,27 +21,41 @@ pub(super) fn fresh(version: u8, stamp: u64, now: u64, max_age: u64) -> bool {
 }
 
 pub(super) fn read(system: &Path, leaf: &str) -> Option<Vec<u8>> {
+    read_from(&system.join("run/omarchy-hwinfo"), leaf, false)
+}
+
+pub(super) fn read_private(path: &Path) -> Option<Vec<u8>> {
+    read_from(path, "sensors.json", true)
+}
+
+fn read_from(path: &Path, leaf: &str, private: bool) -> Option<Vec<u8>> {
+    let limit = if private {
+        crate::bmc_frame::LIMIT
+    } else {
+        LIMIT
+    };
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let dir = File::from(
-        open(
-            system.join("run/omarchy-hwinfo"),
-            flags | OFlags::DIRECTORY,
-            Mode::empty(),
-        )
-        .ok()?,
-    );
+    let dir = File::from(open(path, flags | OFlags::DIRECTORY, Mode::empty()).ok()?);
     let d = dir.metadata().ok()?;
-    if d.mode() & 0o022 != 0 {
+    if d.mode() & 0o022 != 0
+        || (private
+            && (d.mode() & 0o7777 != 0o700 || d.uid() != rustix::process::geteuid().as_raw()))
+    {
         return None;
     }
     let file = File::from(openat(&dir, leaf, flags | OFlags::NONBLOCK, Mode::empty()).ok()?);
     let f = file.metadata().ok()?;
-    if !f.is_file() || f.uid() != d.uid() || f.mode() & 0o022 != 0 || f.len() > LIMIT {
+    if !f.is_file()
+        || f.uid() != d.uid()
+        || f.mode() & 0o022 != 0
+        || f.len() > limit
+        || (private && f.mode() & 0o7777 != 0o600)
+    {
         return None;
     }
     let mut data = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut data).ok()?;
-    Some(data)
+    file.take(limit + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= limit).then_some(data)
 }
 
 pub(super) fn parse<T: DeserializeOwned>(data: &[u8], object_lists: &[&str]) -> Option<T> {

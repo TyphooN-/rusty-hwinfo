@@ -106,6 +106,8 @@ impl Group {
 #[derive(Debug, Default, Serialize)]
 pub struct Snapshot {
     pub groups: Vec<Group>,
+    #[serde(rename = "cpuPackages", skip_serializing_if = "Vec::is_empty")]
+    pub cpu_packages: Vec<cpu::inventory::Package>,
     pub truncated: bool,
 }
 
@@ -165,17 +167,21 @@ fn natural(s: &str) -> String {
         .into_owned()
 }
 
+mod bmc;
 mod clocks;
 mod cpu;
 mod gpu;
 mod hwmon;
 pub mod memory;
+mod platform;
 mod power;
 mod query;
 mod service;
 mod supply;
 pub struct Collector {
     cpu: String,
+    cpu_packages: Vec<cpu::inventory::Package>,
+    platform: Option<platform::Platform>,
     nvidia_query: Option<fn() -> Option<String>>,
     nvidia_power_query: Option<fn() -> Option<String>>,
     next_power_probe: std::time::Instant,
@@ -205,7 +211,9 @@ impl Collector {
                 None
             },
             next_power_probe: std::time::Instant::now(),
-            cpu,
+            cpu: cpu::identity(system, cpu),
+            cpu_packages: cpu::inventory::packages(system),
+            platform: platform::Platform::detect(system),
             clocks,
             amd: if system == Path::new("/") {
                 hwmon::amd_names()
@@ -219,10 +227,21 @@ impl Collector {
     pub fn snapshot(&mut self) -> Snapshot {
         let (mut groups, paths) = supply::collect(&self.root);
         groups.extend(hwmon::collect(self, &paths));
+        if let Some(platform) = &self.platform {
+            platform.annotate(&mut groups);
+        }
         groups.extend(power::collect(&self.root, &mut self.energy));
         gpu::collect(self, &mut groups);
         power::add_totals(&mut groups);
         cpu::combine(self, &mut groups);
+        // Leave package titles intact until all topology joins have finished.
+        if !self.cpu.is_empty() {
+            for g in &mut groups {
+                if g.kind == "cpu_power" && re!(r"^CPU package [0-9]+$").is_match(&g.label) {
+                    g.label = clean(&format!("{} · {}", g.label, self.cpu));
+                }
+            }
+        }
         if !self.cpu.is_empty()
             && !groups
                 .iter()
@@ -239,6 +258,8 @@ impl Collector {
             ));
             groups.push(cpu);
         }
+        // Keep remote labels and watts out of local topology and power totals.
+        groups.extend(bmc::collect(&self.root));
         let order = [
             "system",
             "cpu_power",
@@ -249,6 +270,7 @@ impl Collector {
             "supply",
             "storage",
             "other",
+            "bmc",
         ];
         groups.retain(|g| !g.sensors.is_empty());
         groups.sort_by_key(|g| (order.iter().position(|k| *k == g.kind), g.id.clone()));
@@ -268,7 +290,11 @@ impl Collector {
             room -= g.sensors.len();
         }
         groups.retain(|g| !g.sensors.is_empty());
-        Snapshot { groups, truncated }
+        Snapshot {
+            groups,
+            truncated,
+            cpu_packages: self.cpu_packages.clone(),
+        }
     }
 }
 

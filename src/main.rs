@@ -1,3 +1,5 @@
+mod bmc_frame;
+mod bounded;
 mod display;
 mod model;
 mod sensors;
@@ -9,9 +11,9 @@ use std::process::ExitCode;
 
 const HELP: &str = "Rusty HWInfo — read-only Linux hardware monitor
 Usage: rusty-hwinfo [--memory | --modules | --cpu | --graphics] [--once | --json]
-  --memory     DRAM sensors, active DDR4 timings, firmware and stored SPD profiles
+  --memory     DRAM sensors, DDR1–DDR5 timings where available, firmware and SPD
   --modules    Alias for --memory; JSON keeps the inventory-only format
-  --cpu        CPU sensors and package power domains
+  --cpu        CPU identification, caches, sensors and package power domains
   --graphics   All graphics devices and their sensors
   --once       Print one plain report (automatic for pipes)
   --json       Print one JSON document instead of opening the TUI
@@ -21,6 +23,11 @@ Usage: rusty-hwinfo [--memory | --modules | --cpu | --graphics] [--once | --json
 1 Electrical  2 Temperature  3 All sensors  4 Memory  5 CPU  6 Graphics
 Tab Cycle     ? Help         Q Quit
 
+Live timings: supported AMD K8, Intel 845 and Xeon controllers, AMD UMC via
+compatible ryzen_smu, or an existing corefreq-cli -M report. For protected
+Xeon or K8 data, check omarchy-hwinfo-memory.timer.
+Stored JEDEC, XMP and EXPO profiles are not active settings.
+Optional BMC telemetry: hwinfo-bmc --help. The monitor only reads its cache.
 Missing protected power or clocks? Check omarchy-hwinfo-rapl.timer.
 On x86-64 Arch, run ./install.sh --sampler-only from the rusty-hwinfo checkout.
 Power limits are not measured watts. A dash means no reading, not zero.";
@@ -46,6 +53,9 @@ fn report(json: bool, view: View) -> io::Result<()> {
         }
         if json {
             snapshot.groups.retain(|g| view.matches_group(g));
+            if view != View::Cpu && view != View::All {
+                snapshot.cpu_packages.clear();
+            }
             serde_json::to_writer(&mut out, &snapshot)?;
             writeln!(out)?;
         } else {
