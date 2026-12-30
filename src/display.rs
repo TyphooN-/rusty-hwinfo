@@ -39,9 +39,31 @@ pub fn value(r: &Sensor, n: Option<f64>) -> String {
         Kind::CpuClock | Kind::Clock => format!("{v:.0} MHz"),
         Kind::Percent => format!("{v:.0} %"),
         Kind::Availability => "—".into(),
+        Kind::Mib => format!("{v:.0} MiB"),
+        Kind::MibPerSec => format!("{v:.2} MiB/s"),
     }
 }
-fn hint(r: &Sensor) -> String {
+// Keep units visible in narrow columns; the report and CSV retain the full reading.
+fn cell_value(r: &Sensor, n: Option<f64>, width: usize) -> String {
+    let text = value(r, n);
+    if let Some(mut v) = n
+        && matches!(r.kind, Kind::Mib | Kind::MibPerSec)
+        && text.len() > width
+    {
+        let suffix = if r.kind == Kind::MibPerSec { "/s" } else { "" };
+        for unit in ["MiB", "GiB", "TiB"] {
+            for digits in (0..=1).rev() {
+                let short = format!("{v:.digits$} {unit}{suffix}");
+                if short.len() <= width {
+                    return short;
+                }
+            }
+            v /= 1024.;
+        }
+    }
+    clip(&text, width)
+}
+pub fn hint(r: &Sensor) -> String {
     if r.status == "sampler_unavailable" {
         return "check RAPL sampler".into();
     }
@@ -70,7 +92,8 @@ fn hint(r: &Sensor) -> String {
         "limit" => "limit, not draw",
         "request" => "requested VID",
         "contract" => "negotiated, not draw",
-        "counter" => "energy delta",
+        "counter" if r.kind == Kind::Power => "energy delta",
+        "counter" => "counter interval",
         "firmware" => "firmware VID",
         "estimated" => "estimated V × A",
         "hwinfo_profile" => "HWiNFO estimate",
@@ -93,7 +116,7 @@ fn hint(r: &Sensor) -> String {
         format!("{} · {description}", r.status.replace('_', " "))
     }
 }
-fn inspector(r: &Sensor) -> String {
+pub fn inspector(r: &Sensor) -> String {
     if r.status == "sampler_unavailable" {
         return format!(
             "{} · check omarchy-hwinfo-rapl.timer · {}",
@@ -217,7 +240,7 @@ impl Table {
                     ];
                     let mut end = start;
                     for (i, n) in cells.into_iter().take(self.count).enumerate() {
-                        let val = clip(&value(s, n), self.cell - 1);
+                        let val = cell_value(s, n, self.cell - 1);
                         text.push_str(&" ".repeat(self.cell.saturating_sub(val.width())));
                         text.push_str(&val);
                         if i == 0 {
@@ -284,11 +307,37 @@ fn wrap(lines: &mut Vec<Line>, text: &str, width: usize) {
         lines.push(Line::new(format!("    {part}"), Tone::Body));
     }
 }
-pub fn processors(model: &Model, width: usize) -> Vec<Line> {
+pub fn hardware(model: &Model, width: usize) -> Vec<Line> {
     let mut lines = Vec::new();
-    if model.view != View::Cpu {
+    if !matches!(model.view, View::Cpu | View::Graphics | View::Hardware) {
         return lines;
     }
+    for section in &model.snapshot.hardware {
+        if !model.view.matches_section(section.kind) {
+            continue;
+        }
+        let start = lines.len();
+        wrap(&mut lines, &section.title, width);
+        for line in &mut lines[start..] {
+            line.tone = Tone::Device;
+        }
+        for [label, value] in &section.fields {
+            wrap(&mut lines, &format!("{label}: {value}"), width);
+        }
+        for line in &mut lines[start..] {
+            line.detail = format!("{} · Linux inventory at startup", section.title);
+        }
+    }
+    lines
+}
+pub fn processors(model: &Model, width: usize) -> Vec<Line> {
+    if !matches!(model.view, View::Cpu | View::Hardware) {
+        return vec![];
+    }
+    package_details(model, width)
+}
+pub fn package_details(model: &Model, width: usize) -> Vec<Line> {
+    let mut lines = Vec::new();
     for p in &model.snapshot.cpu_packages {
         let mut parts = vec![format!("Socket {}", p.socket)];
         if let Some(n) = p.cores {
@@ -621,7 +670,7 @@ pub fn plain(model: &Model) -> String {
         report.push('\n');
     }
     let mut groups = model.groups().peekable();
-    if groups.peek().is_none() {
+    if groups.peek().is_none() && model.view != View::Hardware {
         report.push_str(match model.view {
             View::All => "No sensors exposed by the kernel.\n",
             View::Memory => "No DRAM sensors available.\n",
@@ -640,12 +689,25 @@ pub fn plain(model: &Model) -> String {
             ));
         }
     }
+    for line in hardware(model, 256) {
+        report.push_str(&line.text);
+        report.push('\n');
+    }
+    if model.view == View::Hardware
+        && model.snapshot.cpu_packages.is_empty()
+        && model.snapshot.hardware.is_empty()
+    {
+        report.push_str("No hardware information available.\n");
+    }
     if model.snapshot.truncated {
-        report.push_str("Sensor list truncated.\n");
+        report.push_str("Sensor or inventory list truncated.\n");
     }
     report
 }
 pub fn tabs(view: View, width: usize) -> Line {
+    if view == View::Hardware {
+        return Line::new(" [H Hardware]    1–6 Sensors", Tone::Current);
+    }
     let mut line = Line::new("", Tone::Body);
     for (index, v) in crate::model::TABS.into_iter().enumerate() {
         let title = match v {
@@ -790,5 +852,53 @@ mod tests {
         assert!(hint(&r).contains("700 mV × 2"));
         assert_eq!(value(&r, None), "—");
         assert_eq!(value(&r, Some(0.)), "0.000 V");
+    }
+    #[test]
+    fn activity_counters_are_not_reported_as_power() {
+        for kind in [Kind::Percent, Kind::MibPerSec] {
+            let row = Sensor::new(
+                "rate",
+                "Usage",
+                kind,
+                Err("warming"),
+                "counter",
+                "/proc/stat",
+            );
+            assert_eq!(hint(&row), "warming · counter interval");
+        }
+        let watts = Sensor::new(
+            "watts",
+            "Package",
+            Kind::Power,
+            Ok(8.),
+            "counter",
+            "energy_uj",
+        );
+        assert_eq!(hint(&watts), "energy delta");
+    }
+    #[test]
+    fn activity_cells_keep_the_unit_in_narrow_terminals() {
+        use crate::sensors::{Group, Snapshot};
+        let mut group = Group::new("disk", "storage", "Drive", "");
+        group.sensors.push(Sensor::new(
+            "read",
+            "Read rate",
+            Kind::MibPerSec,
+            Ok(1234.55),
+            "counter",
+            "stat",
+        ));
+        let mut m = Model::default();
+        m.view = View::All;
+        m.update(Snapshot {
+            groups: vec![group],
+            ..Default::default()
+        });
+        for width in [79, 119] {
+            let text = &Table::new(width).rows(&m)[1].text;
+            assert_eq!(text.matches("MiB/s").count(), 4, "{text}");
+            assert!(text.width() <= width);
+        }
+        assert!(plain(&m).contains("1234.55 MiB/s"));
     }
 }

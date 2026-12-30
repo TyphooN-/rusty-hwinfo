@@ -143,3 +143,28 @@ fn pipe_defaults_to_plain_text() {
             .contains("Rusty HWInfo")
     );
 }
+
+#[test]
+fn hardware_is_a_separate_report_and_device_inventory_is_scoped() {
+    assert!(cli(&["--help"]).contains("--hardware"));
+    let inv: serde_json::Value = serde_json::from_str(&cli(&["--hardware", "--json"])).unwrap();
+    assert_eq!(inv["groups"], serde_json::json!([]));
+    let text = cli(&["--hardware", "--once"]);
+    assert!(text.starts_with("Rusty HWInfo · Hardware"));
+    for section in inv["hardware"].as_array().into_iter().flatten() {
+        assert!(text.contains(section["title"].as_str().unwrap()));
+    }
+    for (arg, kinds) in [
+        ("--cpu", &["cpu"][..]),
+        ("--graphics", &["gpu", "display"][..]),
+    ] {
+        let doc: serde_json::Value = serde_json::from_str(&cli(&[arg, "--json"])).unwrap();
+        assert!(
+            doc["hardware"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|s| kinds.contains(&s["kind"].as_str().unwrap()))
+        );
+    }
+}

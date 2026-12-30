@@ -1,10 +1,8 @@
 # rusty-hwinfo
 
-A read-only hardware monitor for the Linux terminal. Compare current, minimum,
-maximum and average readings by device, inspect where a voltage came from, or
-check which memory modules the firmware reports. The collectors and terminal
-interface are written in Rust. No desktop, Python runtime or Omarchy installation
-is required.
+A read-only Linux hardware monitor with a terminal interface, JSON reports and
+an optional native desktop app. Both binaries use the same Rust collectors.
+The terminal app works without a desktop, Python or Omarchy.
 
 ## Install and run
 
@@ -34,7 +32,39 @@ The TUI works over SSH with a UTF-8 terminal. At 80×24 it shows four value
 columns; wider terminals add source hints. Narrow terminals hide history columns
 first. Set `NO_COLOR=1` for monochrome output.
 
-## Views and controls
+## Desktop app (optional)
+
+`rusty-gui-hwinfo` runs on Wayland or X11 with OpenGL. `./install.sh --gui`
+installs the terminal tools and the GUI, plus a per-user launcher and icon.
+Use the same flag to update all three binaries. The default build leaves out
+the GUI and its dependencies. To try the GUI without installing:
+
+```sh
+cargo build --release --locked --features gui --bins
+./target/release/rusty-gui-hwinfo
+```
+
+The window opens on **All sensors**. Select a reading for its source and a
+graph of up to 180 samples. Choose a sampling interval from 0.5 to 5 seconds
+(default 1.5). Use **Details** for hardware information and **Sensors** for live
+values. In a narrow window the page menu replaces the sidebar.
+
+| Key | Action |
+| --- | --- |
+| `1`–`6` | Same views as in the terminal below |
+| `0` | System summary |
+| `7` / `8` / `9` | Motherboard / Storage / Devices |
+| `Ctrl+F` / `Esc` | In a sensor table, focus the filter / clear it while focused |
+| `Ctrl+R` | Reset all statistics and graphs when the filter does not have focus |
+
+**Management** shows optional cached BMC readings. **Log CSV** records all
+sensor rows on every poll, even when filtered or hidden, until **Stop CSV** or
+exit. The app creates a new owner-only file in `$XDG_STATE_HOME/rusty-hwinfo`
+(default `~/.local/state/rusty-hwinfo`). The poll timestamp `unix_ms` is
+separate from the producer timestamp `sample_ms` when one is available.
+Device names and sources can identify hardware; review the log before sharing.
+
+## Terminal views and controls
 
 | Key | View |
 | --- | --- |
@@ -44,6 +74,16 @@ first. Set `NO_COLOR=1` for monochrome output.
 | `4` | **Memory** — live DRAM sensors, active controller timings where supported, firmware inventory and stored SPD profiles in one scrollable view |
 | `5` | **CPU** — processor identity, topology and cache layout per socket, then live sensors with paired core clocks and temperatures |
 | `6` | **Graphics** — every GPU group, including GPU memory, clocks, fans, temperatures, power and limits |
+| `H` | **Hardware** — scroll through the full Linux inventory; press `H` again to return |
+
+Use **Hardware** for the motherboard, firmware, chassis, CPU policies, PCIe
+links, graphics memory, displays, disks and attached devices. CPU and Graphics
+also show their own inventory after the live rows. Reopen the monitor to rescan.
+
+**All sensors** adds total, package and physical-core CPU usage, I/O wait,
+steal time, memory and swap usage, disk activity, network throughput, graphics
+memory allocations and battery wear where available. Counter rates need two
+samples. Unsupported readings are not replaced with zeroes.
 
 - `Tab` / `Shift+Tab` or `←` / `→` cycle views. `↑` / `↓` or `k` / `j` select a row. Use `PgUp`, `PgDn`, `Home` and `End` to jump.
 - `Enter` folds or opens the selected device. `G` folds or reopens devices in this view. `S` toggles compact mode.
@@ -68,12 +108,14 @@ sharing the same cache. Different cache layouts are listed separately.
 rusty-hwinfo --once             # all sensor rows, plain text
 rusty-hwinfo --memory --once    # DRAM readings and memory inventory
 rusty-hwinfo --cpu --once       # CPU details, caches and live readings
-rusty-hwinfo --graphics --json  # GPU groups only
+rusty-hwinfo --graphics --json  # GPU readings, GPU details and displays
+rusty-hwinfo --hardware --once  # human-readable hardware inventory
+rusty-hwinfo --hardware --json  # inventory, no live groups
 rusty-hwinfo --json             # one sensor snapshot
 rusty-hwinfo --modules --json   # inventory only, same as --memory --json
 ```
 
-`--memory` (alias `--modules`), `--cpu` and `--graphics` select a starting
+`--memory` (alias `--modules`), `--cpu`, `--graphics` and `--hardware` select a starting
 view in the TUI or scope a report. In JSON, both Memory spellings preserve
 the flat inventory format. For live DRAM values use groups with `kind` set to
 `memory` in `--json`. DRAM and integrated GPU power domains stay with Memory
@@ -82,14 +124,20 @@ has its own `system` group in Electrical, All sensors and the full snapshot.
 
 With no terminal on stdin or stdout, or with `TERM=dumb`, plain text is the
 default. `--json` emits one JSON object and exits. Sensor output has `groups`
-and `truncated`. Full and CPU snapshots also include `cpuPackages` when
-available. Each socket’s `caches` entries give `level`, `type`, `count`,
+and `truncated`. Full, CPU and Hardware snapshots include `cpuPackages` when
+available. `hardware` is an optional list of sections with `kind`, `title` and
+ordered `fields` (pairs of label and formatted value). CPU limits the sections
+to `cpu`; Graphics includes `gpu` and `display`. Hardware returns `groups: []`.
+Use Memory for the separate DIMM and controller inventory.
+
+Each socket’s `caches` entries give `level`, `type`, `count`,
 `sizeKiB`, `ways`, `lineBytes` and `sharedThreads`. Each group contains `sensors` with a `label`, `kind`, `value`,
 `source`, `method` and `status`. A missing value is `null`. Units by kind:
 `power` and `limit` in W, `voltage` and `vid` in V, `current` in A, `temperature`
-in °C, `clock` and `cpu_clock` in MHz, `fan` in RPM and `percent` in %.
+in °C, `clock` and `cpu_clock` in MHz, `fan` in RPM, `percent` in %, `mib` in MiB
+and `mib_per_sec` in MiB/s.
 An `availability` row has a null value and a device status instead of a unit.
-Inventory output has `firmware`, `modules`, `spd`, `spdUnreadable` and
+Memory inventory output has `firmware`, `modules`, `spd`, `spdUnreadable` and
 `controller`. These are the fields inside the Omarchy collector's `memory`
 object; Rust returns them directly, without a wrapper. `controller` contains:
 
@@ -330,13 +378,15 @@ to refresh. IPMI and Redfish readings never enter local power totals. See
 - [Per-socket caches, clocks and power accounting](docs/decisions/0002-cpu-and-power.md)
 - [DDR1–DDR5 profiles, live timings and provider order](docs/decisions/0003-memory-timings.md)
 - [Local IPMI and optional out-of-band management](docs/decisions/0004-management-controllers.md)
+- [Hardware inventory, live utilization and Linux coverage limits](docs/decisions/0005-hardware-inventory.md)
 
 ## Development
 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked
+cargo test --locked --no-default-features
+cargo test --locked --all-features
 bash tests/install.sh
 cargo build --locked --bins
 bash tests/bmc.sh  # Bubblewrap; offline transport fixtures

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rusty HWInfo
+Comment=Inspect Linux hardware, compare sensor readings and record measurements
+Exec=rusty-gui-hwinfo
+Icon=rusty-gui-hwinfo
+Terminal=false
+Categories=System;Monitor;
+Keywords=hardware;sensors;CPU;GPU;temperature;memory;power;
+StartupWMClass=rusty-gui-hwinfo

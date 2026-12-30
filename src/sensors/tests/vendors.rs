@@ -595,6 +595,38 @@ fn drm_and_pci_without_hwmon() {
 }
 
 #[test]
+fn gpu_memory_amounts_and_active_dpm_levels() {
+    let t = Tree::new();
+    let d = pci(&t, "0000:03:00.0", "0x1002", "0x030000");
+    t.put(
+        "bus/pci/devices/0000:03:00.0",
+        &[
+            ("mem_info_vram_total", "8388608"),
+            ("mem_info_vram_used", "1572864"),
+            ("mem_info_gtt_total", "4194304"),
+            ("mem_info_gtt_used", "0"),
+            ("mem_info_vis_vram_total", "1024"),
+            ("mem_info_vis_vram_used", "1025"),
+            ("pp_dpm_socclk", "0: 480Mhz *\n1: 1200Mhz"),
+            ("pp_dpm_fclk", "0: 500Mhz *\n1: 666Mhz *"),
+            ("pp_dpm_vclk", "0: 0MHz *"),
+            ("pp_dpm_dclk", "0: 4Mhz"),
+        ],
+    );
+    let groups = t.read();
+    let g = &groups[0];
+    assert_eq!(find(g, "VRAM used").value, Some(18.75));
+    assert_eq!(find(g, "SoC clock (DPM)").value, Some(480.));
+    assert_eq!(find(g, "Video clock (DPM)").value, Some(0.));
+    assert_eq!(find(g, "VRAM allocated").value, Some(1.5));
+    assert_eq!(find(g, "GTT allocated").value, Some(0.));
+    assert_eq!(g.sensors.len(), 5);
+    std::fs::create_dir_all(d.join("power")).unwrap();
+    std::fs::write(d.join("power/runtime_status"), "suspended").unwrap();
+    assert!(t.read()[0].sensors.iter().all(|s| s.value.is_none()));
+}
+
+#[test]
 fn thermal_fallback_and_motherboard_labels() {
     let t = Tree::new();
     t.put(
@@ -745,6 +777,8 @@ fn nvidia_pci_identity_units_and_no_double_counting() {
     assert_eq!(find(&g[1], "GPU fan speed").kind, Kind::Percent);
     assert_eq!(find(&g[1], "GPU power").source, "nvidia-smi/power.draw");
     assert_eq!(find(&g[1], "VRAM used").value, Some(25.));
+    assert_eq!(find(&g[1], "VRAM allocated").value, Some(100.));
+    assert!(!g[0].sensors.iter().any(|s| s.label == "VRAM allocated"));
     assert_eq!(find(&g[1], "GPU utilization").value, Some(93.));
     assert_eq!(find(&g[1], "Memory clock").value, Some(8600.));
     c.nvidia_query = Some(|| Some(CSV.replace("60.25", "N/A")));
@@ -884,4 +918,30 @@ fn cpu_packages_deduplicate_smt_and_keep_socket_and_cache_geometry() {
     ] {
         assert!(plain.contains(part), "missing {part}: {plain}");
     }
+}
+
+#[test]
+fn gpu_inventory_reuses_the_first_resolved_pci_sample() {
+    let t = Tree::new();
+    pci(&t, "0001:0a:00.0", "0x10de", "0x030200");
+    pci(&t, "0000:0a:00.0", "0x1002", "0x030000");
+    t.put("bus/pci/devices/0000:0a:00.0", &[("revision", "0xc1")]);
+    let mut c = Collector::at(t.0.path());
+    c.amd.insert("0x2684:0xc1".into(), "Test Radeon".into());
+    c.nvidia_query = Some(|| Some(CSV.into()));
+    let info = c.snapshot().hardware;
+    assert!(
+        info[0]
+            .fields
+            .contains(&["Product".into(), "Test Radeon".into()])
+    );
+    assert!(!info[0].fields.iter().any(|f| f[0] == "VRAM"));
+    assert!(
+        info[1]
+            .fields
+            .contains(&["Product".into(), "NVIDIA RTX A".into()])
+    );
+    assert!(info[1].fields.contains(&["VRAM".into(), "400 MiB".into()]));
+    c.nvidia_query = None;
+    assert_eq!(c.snapshot().hardware[1].fields, info[1].fields);
 }

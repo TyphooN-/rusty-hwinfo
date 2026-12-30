@@ -1,27 +1,25 @@
-mod bmc_frame;
-mod bounded;
-mod display;
-mod model;
-mod sensors;
 mod tui;
+
+use rusty_hwinfo::{display, model, sensors};
 
 use model::{Model, View};
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 const HELP: &str = "Rusty HWInfo — read-only Linux hardware monitor
-Usage: rusty-hwinfo [--memory | --modules | --cpu | --graphics] [--once | --json]
+Usage: rusty-hwinfo [--memory | --modules | --cpu | --graphics | --hardware] [--once | --json]
   --memory     DRAM sensors, DDR1–DDR5 timings where available, firmware and SPD
   --modules    Alias for --memory; JSON keeps the inventory-only format
   --cpu        CPU identification, caches, sensors and package power domains
   --graphics   All graphics devices and their sensors
+  --hardware   Linux hardware inventory without live sensor groups
   --once       Print one plain report (automatic for pipes)
   --json       Print one JSON document instead of opening the TUI
   -h, --help   Show this help
   -V, --version  Print version
 
 1 Electrical  2 Temperature  3 All sensors  4 Memory  5 CPU  6 Graphics
-Tab Cycle     ? Help         Q Quit
+Tab Cycle     H Hardware     ? Help         Q Quit
 
 Live timings: supported AMD K8, Intel 845 and Xeon controllers, AMD UMC via
 compatible ryzen_smu, or an existing corefreq-cli -M report. For protected
@@ -53,7 +51,8 @@ fn report(json: bool, view: View) -> io::Result<()> {
         }
         if json {
             snapshot.groups.retain(|g| view.matches_group(g));
-            if view != View::Cpu && view != View::All {
+            snapshot.hardware.retain(|s| view.matches_section(s.kind));
+            if !matches!(view, View::Cpu | View::All | View::Hardware) {
                 snapshot.cpu_packages.clear();
             }
             serde_json::to_writer(&mut out, &snapshot)?;
@@ -78,6 +77,7 @@ fn app() -> io::Result<ExitCode> {
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("--modules" | "--memory") if view.is_none() => view = Some(View::Memory),
+            Some("--hardware") if view.is_none() => view = Some(View::Hardware),
             Some("--cpu") if view.is_none() => view = Some(View::Cpu),
             Some("--graphics") if view.is_none() => view = Some(View::Graphics),
             Some("--once") if !json => once = true,

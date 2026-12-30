@@ -4,6 +4,7 @@ use tempfile::TempDir;
 
 mod bmc;
 mod clocks;
+mod usage;
 mod vendors;
 
 struct Tree(TempDir);

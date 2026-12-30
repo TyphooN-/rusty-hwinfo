@@ -84,6 +84,7 @@ fn paint(lines: &[Line], width: usize, color: bool) -> io::Result<()> {
 #[derive(Default)]
 struct Screen {
     model: Model,
+    previous_view: View,
     inventory: Option<Inventory>,
     pending: Option<Receiver<Inventory>>,
     cursor: usize,
@@ -112,6 +113,9 @@ impl Screen {
         Ok(())
     }
     fn switch(&mut self, v: View) -> io::Result<()> {
+        if v == View::Hardware {
+            self.previous_view = self.model.view;
+        }
         self.model.view = v;
         self.cursor = 0;
         self.top = 0;
@@ -135,7 +139,15 @@ impl Screen {
         match key.code {
             Esc => return Ok(false),
             Char('?') => self.help = true,
+            Char('h' | 'H') => self.switch(if self.model.view == View::Hardware {
+                self.previous_view
+            } else {
+                View::Hardware
+            })?,
             Char(n @ '1'..='6') => self.switch(TABS[n as usize - '1' as usize])?,
+            Tab | Right | BackTab | Left if self.model.view == View::Hardware => {
+                self.switch(self.previous_view)?
+            }
             Tab | Right | BackTab | Left => {
                 let index = TABS
                     .iter()
@@ -207,7 +219,7 @@ impl Screen {
                 " PgUp/PgDn  Page    Home/End  Jump",
                 " Enter  Fold device   G  Fold/open all",
                 " R  Reset stats / refresh Memory",
-                " S  Compact mode   ~  Estimate",
+                " S Compact   H Hardware   ~ Estimate",
                 " Q  Quit     Any other key  Back",
             ]
             .iter()
@@ -215,6 +227,7 @@ impl Screen {
             .map(|(i, msg)| Line::new(*msg, if i == 0 { Current } else { Body }))
             .collect();
         }
+        let hardware = self.model.view == View::Hardware;
         let memory = self.model.view == View::Memory;
         let table = Table::new(w);
         let mut frame = vec![];
@@ -228,7 +241,13 @@ impl Screen {
         if !self.compact {
             let (total, groups) = self.model.view_counts();
             let sensor = if total == 1 { "sensor" } else { "sensors" };
-            let heading = if memory && groups == 0 {
+            let heading = if hardware {
+                if self.model.snapshot.truncated {
+                    " Rusty HWInfo    HARDWARE · truncated".to_owned()
+                } else {
+                    " Rusty HWInfo    HARDWARE INVENTORY".to_owned()
+                }
+            } else if memory && groups == 0 {
                 " Rusty HWInfo    MEMORY INVENTORY".to_owned()
             } else if self.model.snapshot.truncated {
                 format!(" Rusty HWInfo    {status} · truncated")
@@ -252,6 +271,8 @@ impl Screen {
         }
         self.lines.extend(rows);
         let sensor_lines = self.lines.len();
+        self.lines.extend(display::hardware(&self.model, w));
+        let has_details = self.lines.len() > sensor_lines;
         if memory {
             if let Some(inv) = &self.inventory {
                 self.lines.extend(display::modules(inv, w));
@@ -264,6 +285,8 @@ impl Screen {
             self.lines.push(Line::new(
                 if self.updated.is_none() {
                     "  Reading sensors…"
+                } else if hardware {
+                    "  No hardware information available."
                 } else {
                     "  No sensors available in this view."
                 },
@@ -279,7 +302,9 @@ impl Screen {
             .min(self.cursor)
             .min(count.saturating_sub(self.page))
             .max((self.cursor + 1).saturating_sub(self.page));
-        frame.push(if cpu_lines > 0 && self.top <= cpu_lines {
+        frame.push(if hardware || (has_details && self.top >= sensor_lines) {
+            Line::new(" Hardware · Linux inventory", Muted)
+        } else if cpu_lines > 0 && self.top <= cpu_lines {
             Line::new(" Processor · Topology · Cache", Muted)
         } else if memory && self.top >= sensor_lines {
             Line::new(" Controller · Firmware · Stored SPD", Muted)
@@ -311,14 +336,16 @@ impl Screen {
         };
         frame.push(Line::new(format!(" {note}"), tone));
         let action = if memory { "R Refresh" } else { "R Reset" };
-        let keys = if w >= 72 {
+        let keys = if hardware {
+            "↑↓ Move  H Back  ? Help  Q Quit".to_owned()
+        } else if w >= 72 {
             format!(
-                "↑↓ Move  {}  {action}  S {}  ? Help  Q Quit",
+                "↑↓ Move  {}  {action}  H Hardware  S {}  ? Help  Q Quit",
                 if memory { "PgDn Page" } else { "Enter Fold" },
                 if self.compact { "Expand" } else { "Compact" }
             )
         } else {
-            format!("{action}  ? Help  Q Quit")
+            format!("{action}  H Info  ? Help  Q Quit")
         };
         frame.push(Line::new(
             format!(" {}/{}  {keys}", self.cursor + 1, count),
@@ -416,6 +443,17 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
     fn key(s: &mut Screen, k: KeyCode) {
         assert!(s.key(KeyEvent::new(k, KeyModifiers::NONE)).unwrap());
+    }
+
+    #[test]
+    fn hardware_has_an_independent_scrollable_view() {
+        let mut s = Screen::default();
+        key(&mut s, KeyCode::Char('5'));
+        key(&mut s, KeyCode::Char('h'));
+        let frame = s.frame(39, 9);
+        assert!(frame.iter().any(|l| l.text.contains("Hardware")));
+        key(&mut s, KeyCode::Char('h'));
+        assert_eq!(s.model.view.title(), "CPU");
     }
     #[test]
     fn resize_scroll_fold_and_reset_keep_focus_visible() {
@@ -666,6 +704,42 @@ mod tests {
             s.lines
                 .iter()
                 .any(|l| l.text.contains("Active timings unavailable"))
+        );
+    }
+    #[test]
+    fn hardware_renders_filtered_sections_even_without_sensors() {
+        let mut s = Screen::default();
+        s.model.update(Snapshot {
+            hardware: vec![
+                crate::sensors::Section {
+                    kind: "board",
+                    title: "Board and firmware".into(),
+                    fields: vec![["BIOS".into(), "Sample firmware".into()]],
+                },
+                crate::sensors::Section {
+                    kind: "display",
+                    title: "Display DP-1".into(),
+                    fields: vec![["Modes".into(), "1920x1080".into()]],
+                },
+            ],
+            ..Default::default()
+        });
+        key(&mut s, KeyCode::Char('6'));
+        let frame = s.frame(79, 24);
+        assert!(frame.iter().any(|l| l.text.contains("1920x1080")));
+        assert!(
+            !frame
+                .iter()
+                .any(|l| l.text.contains("firmware") || l.text.contains("Processor"))
+        );
+        key(&mut s, KeyCode::Char('h'));
+        let frame = s.frame(39, 9);
+        assert!(frame.iter().any(|l| l.text.contains("Sample firmware")));
+        key(&mut s, KeyCode::End);
+        assert!(
+            s.frame(39, 9)
+                .iter()
+                .any(|l| l.text.starts_with('>') && l.text.contains("1920x1080"))
         );
     }
 }

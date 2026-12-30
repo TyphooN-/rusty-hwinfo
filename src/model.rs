@@ -1,5 +1,6 @@
 use crate::sensors::{Group, Kind, Sensor, Snapshot};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
@@ -10,6 +11,7 @@ pub enum View {
     Memory,
     Cpu,
     Graphics,
+    Hardware,
 }
 pub const TABS: [View; 6] = [
     View::Electrical,
@@ -24,6 +26,7 @@ pub struct Model {
     pub snapshot: Snapshot,
     pub view: View,
     pub collapsed: HashSet<String>,
+    trace_limit: usize,
     history: HashMap<(String, String), Stats>,
 }
 #[derive(Default)]
@@ -33,17 +36,24 @@ pub struct Stats {
     pub max: f64,
     pub avg: f64,
     stamp: Option<u64>,
+    pub trace: VecDeque<(Instant, Option<f64>)>,
 }
 pub enum Row<'a> {
     Group(&'a Group, usize),
     Sensor(&'a Group, &'a Sensor, Option<&'a Sensor>),
 }
 impl Stats {
-    fn observe(&mut self, s: &Sensor) {
-        let Some(value) = s.value else { return };
-        if s.sample_ms.is_some() && s.sample_ms == self.stamp {
+    fn observe(&mut self, s: &Sensor, at: Instant, limit: usize) {
+        if s.value.is_some() && s.sample_ms.is_some() && s.sample_ms == self.stamp {
             return;
         }
+        if limit > 0 {
+            while self.trace.len() >= limit {
+                self.trace.pop_front();
+            }
+            self.trace.push_back((at, s.value));
+        }
+        let Some(value) = s.value else { return };
         self.stamp = s.sample_ms;
         self.min = if self.count == 0 {
             value
@@ -68,10 +78,21 @@ impl View {
             Self::Memory => "Memory",
             Self::Cpu => "CPU",
             Self::Graphics => "Graphics",
+            Self::Hardware => "Hardware",
+        }
+    }
+    pub fn matches_section(self, kind: &str) -> bool {
+        match self {
+            Self::All | Self::Hardware => true,
+            Self::Cpu => kind == "cpu",
+            Self::Graphics => matches!(kind, "gpu" | "display"),
+            Self::Memory => kind == "memory",
+            Self::Temperature | Self::Electrical => false,
         }
     }
     pub fn matches_group(self, g: &Group) -> bool {
         match self {
+            Self::Hardware => false,
             Self::Cpu => matches!(g.kind, "cpu" | "cpu_power"),
             Self::Graphics => g.kind == "gpu",
             Self::Memory => g.kind == "memory",
@@ -88,13 +109,21 @@ impl View {
                 )
             }
             Self::Temperature => r.kind == Temperature,
+            Self::Hardware => false,
             Self::All | Self::Memory | Self::Cpu | Self::Graphics => true,
         }
     }
 }
 impl Model {
+    pub fn set_trace_limit(&mut self, limit: usize) {
+        self.trace_limit = limit;
+        for stats in self.history.values_mut() {
+            stats.trace.drain(..stats.trace.len().saturating_sub(limit));
+        }
+    }
     pub fn update(&mut self, next: Snapshot) {
         // Only carry history across consecutive snapshots of the same physical signal.
+        let at = Instant::now();
         let mut history = HashMap::new();
         for g in &next.groups {
             let prior = self.snapshot.groups.iter().find(|old| old.id == g.id);
@@ -119,7 +148,7 @@ impl Model {
                 } else {
                     Stats::default()
                 };
-                stats.observe(r);
+                stats.observe(r, at, self.trace_limit);
                 if stats.count > 0 {
                     history.insert(key, stats);
                 }
@@ -150,6 +179,9 @@ impl Model {
             .fold((0, 0), |(total, groups), count| (total + count, groups + 1))
     }
     pub fn rows(&self) -> Vec<Row<'_>> {
+        self.rows_with_folds(true)
+    }
+    pub fn rows_with_folds(&self, fold: bool) -> Vec<Row<'_>> {
         let mut rows = vec![];
         for g in self.groups() {
             let mut pairs = HashMap::new();
@@ -179,7 +211,7 @@ impl Model {
                 continue;
             }
             rows.push(Row::Group(g, visible.len()));
-            if !self.collapsed.contains(&g.id) {
+            if !fold || !self.collapsed.contains(&g.id) {
                 rows.extend(
                     visible
                         .into_iter()
@@ -268,5 +300,42 @@ mod tests {
         }
         m.collapsed.insert("pkg".into());
         assert_eq!(m.rows().len(), 1);
+    }
+
+    #[test]
+    fn graph_uses_publications_not_redraws_and_breaks_at_missing_samples() {
+        let mut m = Model::default();
+        m.set_trace_limit(3);
+        let values = |model: &Model| {
+            let g = &model.snapshot.groups[0];
+            model
+                .stats(g, &g.sensors[0])
+                .unwrap()
+                .trace
+                .iter()
+                .map(|(_, v)| *v)
+                .collect::<Vec<_>>()
+        };
+        m.update(sample(50., 1));
+        m.update(sample(50., 1));
+        m.update(sample(52.4, 2));
+        let mut missing = sample(0., 3);
+        missing.groups[0].sensors[0].value = None;
+        m.update(missing);
+        assert_eq!(values(&m), vec![Some(50.), Some(52.4), None]);
+        m.update(sample(81., 4));
+        assert_eq!(values(&m), vec![Some(52.4), None, Some(81.)]);
+        assert_eq!(
+            m.stats(&m.snapshot.groups[0], &m.snapshot.groups[0].sensors[0])
+                .unwrap()
+                .count,
+            3
+        );
+        let mut next = sample(49., 5);
+        next.groups[0].sensors[0].source = "other".into();
+        m.update(next);
+        assert_eq!(values(&m), vec![Some(49.)]);
+        m.reset();
+        assert_eq!(values(&m), vec![Some(49.)]);
     }
 }

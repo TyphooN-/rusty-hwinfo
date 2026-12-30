@@ -3,11 +3,21 @@ name = "rusty-hwinfo"
 default-run = "rusty-hwinfo"
 version = "0.3.0"
 edition = "2024"
-description = "Read-only Linux hardware sensors and memory inventory in your terminal"
+description = "Read-only Linux hardware monitor for the desktop, terminal and scripts"
 license = "GPL-3.0-only"
 repository = "https://github.com/TyphooN-/rusty-hwinfo"
 
+[features]
+gui = ["dep:eframe", "dep:egui_extras"]
+
+[[bin]]
+name = "rusty-gui-hwinfo"
+path = "src/bin/rusty-gui-hwinfo/main.rs"
+required-features = ["gui"]
+
 [dependencies]
+eframe = { version = "0.37", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard"] }
+egui_extras = { version = "0.37", optional = true, default-features = false }
 crossterm = { version = "0.29", default-features = false, features = ["events"] }
 regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
 rustix = { version = "1", features = ["fs", "time", "process"] }

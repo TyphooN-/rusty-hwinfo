@@ -9,10 +9,11 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export HOME="$work/test home" TMPDIR="$work/tmp" LOG="$work/calls"
 export PATH="$work/bin:/usr/bin:/bin"
-unset CARGO_HOME CARGO_INSTALL_ROOT
+unset CARGO_HOME CARGO_INSTALL_ROOT XDG_DATA_HOME
 mkdir -p "$HOME" "$TMPDIR" "$work/bin" "$work/source tree"
 cp "$repo/install.sh" "$repo/Cargo.toml" "$repo/Cargo.lock" "$work/source tree/"
 export SOURCE="$work/source tree"
+cp -R "$repo/share" "$SOURCE/"
 cd "$HOME"
 installer="$SOURCE/install.sh"
 
@@ -26,11 +27,13 @@ done
 stub cargo '
   echo cargo >> "$LOG"
   [[ $1 == install && $2 == --locked && $3 == --path && $4 == "$SOURCE" ]]
-  [[ $# == 6 && $5 == --root && $6 == "${CARGO_INSTALL_ROOT:-$HOME/.cargo}" ]]
+  [[ $5 == --root && $6 == "${CARGO_INSTALL_ROOT:-$HOME/.cargo}" ]]
+  [[ $# == 6 || ( $# == 8 && $7 == --features && $8 == gui ) ]]
   [[ -z ${FAIL_CARGO:-} ]] || exit 17
   mkdir -p "$6/bin"
   printf "#!/bin/sh\necho rusty-hwinfo-test\n" > "$6/bin/rusty-hwinfo"
   chmod +x "$6/bin/rusty-hwinfo"
+  if [[ $# == 8 ]]; then cp "$6/bin/rusty-hwinfo" "$6/bin/rusty-gui-hwinfo"; fi
   if [[ -z ${MISSING_BMC:-} ]]; then
     printf "#!/bin/sh\n[ \$1 = --help ] || exit 1\n" > "$6/bin/hwinfo-bmc"
     chmod +x "$6/bin/hwinfo-bmc"
@@ -51,6 +54,18 @@ export CARGO_INSTALL_ROOT="$HOME/custom root"
 if FAIL_CARGO=1 "$installer" > /dev/null 2>&1; then exit 1; fi
 [[ $(<"$LOG") == cargo ]]
 printf 'App-only install, custom location, argument checks and failure propagation passed.\n'
+
+
+export XDG_DATA_HOME="$work/desktop data"
+launcher="$XDG_DATA_HOME/applications/rusty-gui-hwinfo.desktop"
+[[ ! -e $launcher && ! -e "$CARGO_INSTALL_ROOT/bin/rusty-gui-hwinfo" ]]
+"$installer" --gui >/dev/null
+[[ -x "$CARGO_INSTALL_ROOT/bin/rusty-gui-hwinfo" ]]
+grep -Fxq "Exec=\"$CARGO_INSTALL_ROOT/bin/rusty-gui-hwinfo\"" "$launcher"
+[[ -f "$XDG_DATA_HOME/icons/hicolor/scalable/apps/rusty-gui-hwinfo.svg" ]]
+if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$launcher"; fi
+"$installer" --gui >/dev/null
+printf 'GUI installation with an absolute launcher and a custom Cargo path passed.\n'
 
 # Supply a harmless sampler archive in place of the remote transport. Require a
 # full commit ID, the matching fetch result and only the headless entry point.

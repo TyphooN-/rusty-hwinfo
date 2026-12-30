@@ -10,6 +10,10 @@ colors:
   muted: "#a8a8a8"
   warning: "#ffd787"
   ring: "#ffffff"
+  rail: "#0e141c"
+  row: "#18212c"
+  selected: "#193844"
+  grid: "#38495c"
 typography:
   body:
     fontFamily: monospace
@@ -31,6 +35,11 @@ components:
   detail: { backgroundColor: "{colors.surface}", textColor: "{colors.muted}" }
   missing: { backgroundColor: "{colors.surface}", textColor: "{colors.warning}" }
   cursor: { backgroundColor: "{colors.surface}", textColor: "{colors.ring}" }
+  sidebar: { backgroundColor: "{colors.rail}", textColor: "{colors.on-surface}" }
+  row: { backgroundColor: "{colors.row}", textColor: "{colors.on-surface}" }
+  row-selected: { backgroundColor: "{colors.selected}", textColor: "{colors.primary}" }
+  graph: { backgroundColor: "{colors.rail}", textColor: "{colors.primary}" }
+  graph-grid: { backgroundColor: "{colors.grid}", textColor: "{colors.on-surface}" }
 ---
 
 ## Overview
@@ -53,6 +62,13 @@ One terminal cell grid, regular and bold. Respect terminal font and fallback (e.
 
 One-cell edge and two-cell indentation. Pin view names, column labels, selection detail and keys. Only the table scrolls. At 120×40 include source hints; at 80×24 keep four numeric columns aligned. Narrower terminals can omit history columns before sacrificing Current. Below 40×9 show a resize message. Compact mode keeps the table and trims secondary chrome.
 
+On the desktop, keep the same palette. Use proportional labels and monospace
+values. A fixed navigation rail steps aside for a view menu in narrow tiles.
+A pinned toolbar controls sampling and logging; only the readings or the
+inventory scroll. Aim for 24–28 pt sensor rows at normal scale. At 720×480
+keep all numeric columns reachable and switch to compact labels. Wrap long
+inventory values and expose the full reading source in the inspector.
+
 ## Elevation & Depth
 
 Flat. No shadows, cards or ornamental borders.
@@ -63,9 +79,16 @@ Square cell edges throughout.
 
 ## Components
 
-Numbered tabs use a visible active marker: Electrical, Temperature, All sensors, Memory, CPU and Graphics. Keep all six keys visible even at minimum width. CPU and Graphics include whole device groups, not just their temperatures. Pair matched CPU clocks and temperatures in both CPU and All sensors.
+Numbered tabs use a visible active marker: Electrical, Temperature, All sensors, Memory, CPU and Graphics. `H` opens the scrollable hardware inventory and returns to the previous tab. Inventory fields have no sensor statistics. Keep all six keys visible even at minimum width. CPU and Graphics include whole device groups, not just their temperatures. Pair matched CPU clocks and temperatures in both CPU and All sensors.
 
 Device headings use disclosure signs, readings have units, and a persistent pointer marks the focused line. A dash is missing, never zero. Distinguish waiting, no data, unreadable inventory and stale results. Memory scrolls from live DRAM sensors into the controller, firmware and stored SPD snapshot. Group matching channels, wrap timing names with their cycle counts, and label warnings as actual/minimum even without color.
+
+Desktop: All sensors opens the live comparison table. System summary and the
+individual device pages use flat labelled sections. Collapse groups and search
+without discarding samples. Hover and selection have distinct backgrounds.
+The inspector shows a single labelled trace with a muted grid, numeric range
+and elapsed time. Do not interpolate across unavailable readings. Name stale,
+empty and disconnected states. CSV logging is explicit and shows the path.
 
 ## Motion & Interaction
 

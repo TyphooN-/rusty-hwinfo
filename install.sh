@@ -4,8 +4,9 @@ set -euo pipefail
 unset CDPATH
 
 usage() {
-  printf '%s\n' 'Usage: ./install.sh [--with-sampler | --sampler-only]' \
+  printf '%s\n' 'Usage: ./install.sh [--gui | --with-sampler | --sampler-only]' \
     'Default: install rusty-hwinfo and hwinfo-bmc in your Cargo bin directory without sudo.' \
+    '--gui           Also install the native GUI and a per-user desktop launcher.' \
     '--with-sampler  Install the app and optional power, clock and memory readers.' \
     '--sampler-only  Install only the readers, without Cargo or a desktop.' \
     'Sampler: x86-64 Arch Linux, systemd 253+, base-devel, git, jq and sudo.' \
@@ -18,21 +19,43 @@ fail() { printf 'rusty-hwinfo install: %s\n' "$*" >&2; exit 1; }
 (( $# <= 1 )) || { usage >&2; exit 2; }
 case ${1-} in
   '') (( $# == 0 )) || { usage >&2; exit 2; } ;;
-  --with-sampler|--sampler-only) ;;
+  --gui|--with-sampler|--sampler-only) ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
 (( EUID != 0 )) || fail 'run as your regular user, not under sudo'
+
+
+# No PATH assumption: graphical launchers may not inherit the interactive shell.
+install_desktop() (
+  local assets=$1 exe=$2 data=${XDG_DATA_HOME:-$HOME/.local/share}
+  local app=rusty-gui-hwinfo file tmp line
+  [[ $data == /* && $exe == /* && $exe != *[[:cntrl:]]* && $exe != *['"\$`%=']* ]] ||
+    fail 'use absolute XDG and Cargo directories and a launcher-safe Cargo path'
+  "$exe" --version
+  install -Dm644 -- "$assets/$app.svg" "$data/icons/hicolor/scalable/apps/$app.svg"
+  mkdir -p -- "$data/applications"
+  file=$data/applications/$app.desktop
+  tmp=$(mktemp -- "$file.XXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  while IFS= read -r line; do
+    if [[ $line == Exec=* ]]; then printf 'Exec="%s"\n' "$exe"; else printf '%s\n' "$line"; fi
+  done < "$assets/$app.desktop" > "$tmp"
+  chmod 644 "$tmp"
+  mv -T -- "$tmp" "$file"
+  printf 'Installed %s\n' "$exe" "$file"
+)
 
 install_app() {
   local source prefix bin
   command -v cargo >/dev/null || fail 'install a recent stable Rust toolchain with Cargo'
   source=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
   prefix=${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}
-  cargo install --locked --path "$source" --root "$prefix"
+  cargo install --locked --path "$source" --root "$prefix" "$@"
   bin=$prefix/bin/rusty-hwinfo
   "$bin" --version
   "$prefix/bin/hwinfo-bmc" --help >/dev/null
+  if (( $# )); then install_desktop "$source/share" "$prefix/bin/rusty-gui-hwinfo"; fi
   printf 'Installed %s\n' "$bin" "$prefix/bin/hwinfo-bmc"
   if [[ $(command -v rusty-hwinfo || true) != "$bin" ]]; then
     printf 'To use this build in your current shell: export PATH=%q:"$PATH"\n' "$prefix/bin"
@@ -75,6 +98,7 @@ install_sampler() (
 )
 
 case ${1-} in
+  --gui) install_app --features gui ;;
   --sampler-only) install_sampler ;;
   --with-sampler) install_app; install_sampler ;;
   *) install_app ;;

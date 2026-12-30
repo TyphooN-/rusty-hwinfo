@@ -28,6 +28,8 @@ pub enum Kind {
     Clock,
     Percent,
     Availability,
+    Mib,
+    MibPerSec,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -108,6 +110,8 @@ pub struct Snapshot {
     pub groups: Vec<Group>,
     #[serde(rename = "cpuPackages", skip_serializing_if = "Vec::is_empty")]
     pub cpu_packages: Vec<cpu::inventory::Package>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hardware: Vec<Section>,
     pub truncated: bool,
 }
 
@@ -172,15 +176,22 @@ mod clocks;
 mod cpu;
 mod gpu;
 mod hwmon;
+mod inventory;
+pub use inventory::Section;
 pub mod memory;
 mod platform;
 mod power;
 mod query;
 mod service;
 mod supply;
+mod usage;
+
+const MAX_GROUPS: usize = 80;
+const MAX_SENSORS: usize = 512;
 pub struct Collector {
     cpu: String,
     cpu_packages: Vec<cpu::inventory::Package>,
+    hardware: Option<(Vec<Section>, bool)>,
     platform: Option<platform::Platform>,
     nvidia_query: Option<fn() -> Option<String>>,
     nvidia_power_query: Option<fn() -> Option<String>>,
@@ -188,6 +199,7 @@ pub struct Collector {
     clocks: clocks::Platform,
     amd: std::collections::HashMap<String, String>,
     root: PathBuf,
+    usage: usage::State,
     energy: std::collections::HashMap<PathBuf, power::Counter>,
     hwmon_energy: std::collections::HashMap<PathBuf, power::Counter>,
 }
@@ -200,6 +212,7 @@ impl Collector {
         let smi = system == Path::new("/") && Path::new("/usr/bin/nvidia-smi").is_file();
         Self {
             root: system.join("sys"),
+            usage: Default::default(),
             nvidia_query: if smi {
                 Some(|| query::Query::Nvidia.output())
             } else {
@@ -213,6 +226,7 @@ impl Collector {
             next_power_probe: std::time::Instant::now(),
             cpu: cpu::identity(system, cpu),
             cpu_packages: cpu::inventory::packages(system),
+            hardware: None,
             platform: platform::Platform::detect(system),
             clocks,
             amd: if system == Path::new("/") {
@@ -231,7 +245,7 @@ impl Collector {
             platform.annotate(&mut groups);
         }
         groups.extend(power::collect(&self.root, &mut self.energy));
-        gpu::collect(self, &mut groups);
+        let products = gpu::collect(self, &mut groups);
         power::add_totals(&mut groups);
         cpu::combine(self, &mut groups);
         // Leave package titles intact until all topology joins have finished.
@@ -272,11 +286,15 @@ impl Collector {
             "other",
             "bmc",
         ];
-        groups.retain(|g| !g.sensors.is_empty());
+        let usage_clipped = self.usage.collect(&self.root, &mut groups);
         groups.sort_by_key(|g| (order.iter().position(|k| *k == g.kind), g.id.clone()));
-        let mut truncated = groups.len() > 80;
-        groups.truncate(80);
-        let mut room = 512;
+        // Reuse the first PCI-matched vendor sample. Do not run a second GPU query.
+        let (hardware, hardware_truncated) = self.hardware.get_or_insert_with(|| {
+            inventory::collect(self.root.parent().unwrap_or(&self.root), &products)
+        });
+        let mut truncated = usage_clipped || *hardware_truncated || groups.len() > MAX_GROUPS;
+        groups.truncate(MAX_GROUPS);
+        let mut room = MAX_SENSORS;
         for g in &mut groups {
             g.sensors.sort_by_cached_key(|s| {
                 (
@@ -294,6 +312,7 @@ impl Collector {
             groups,
             truncated,
             cpu_packages: self.cpu_packages.clone(),
+            hardware: hardware.clone(),
         }
     }
 }

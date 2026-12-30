@@ -197,8 +197,18 @@ fn nvidia(g: &mut Group, fields: &[&str; 12], known: &HashSet<String>) {
             ));
         }
     }
-    if let (Some(used), Some(total)) = (value(10, 0., 1e9), value(11, 1., 1e9)) {
+    if let (Some(used), Some(total)) = (value(10, 0., 1e9), value(11, 1., 1e9))
+        && used <= total
+    {
         vram(g, used, total, "nvidia-smi/memory.used / memory.total");
+        g.sensors.push(Sensor::new(
+            "gpu/vram_used",
+            "VRAM allocated",
+            Mib,
+            Ok(used),
+            "reading",
+            "nvidia-smi/memory.used",
+        ));
     }
 }
 
@@ -218,16 +228,65 @@ fn amd(g: &mut Group, device: &Path) {
             ));
         }
     }
-    if let (Ok(used), Ok(total)) = (
-        number(device.join("mem_info_vram_used")),
-        number(device.join("mem_info_vram_total")),
-    ) {
-        vram(
-            g,
-            used as f64,
-            total as f64,
-            "amdgpu/mem_info_vram_used / mem_info_vram_total",
-        );
+    for (pool, label) in [
+        ("vram", "VRAM allocated"),
+        ("vis_vram", "CPU-visible VRAM allocated"),
+        ("gtt", "GTT allocated"),
+    ] {
+        let key = format!("mem_info_{pool}_used");
+        let (Ok(used), Ok(total)) = (
+            number(device.join(&key)),
+            number(device.join(format!("mem_info_{pool}_total"))),
+        ) else {
+            continue;
+        };
+        if total <= 0 || !(0..=total).contains(&used) {
+            continue;
+        }
+        if pool == "vram" {
+            vram(
+                g,
+                used as f64,
+                total as f64,
+                "amdgpu/mem_info_vram_used / mem_info_vram_total",
+            );
+        }
+        g.sensors.push(Sensor::new(
+            format!("gpu/{pool}_used"),
+            label,
+            Mib,
+            Ok(used as f64 / 1_048_576.),
+            "reading",
+            &format!("amdgpu/{key}"),
+        ));
+    }
+    // The asterisk selects a driver power state, not a measured oscillator frequency.
+    for (suffix, label) in [
+        ("socclk", "SoC"),
+        ("fclk", "Fabric"),
+        ("dcefclk", "Display"),
+        ("vclk", "Video"),
+        ("dclk", "Decoder"),
+        ("vclk1", "Video 1"),
+        ("dclk1", "Decoder 1"),
+    ] {
+        let key = format!("pp_dpm_{suffix}");
+        let levels = text(device.join(&key));
+        let mut marked = levels.lines().filter(|line| line.contains('*'));
+        if let (Some(line), None) = (marked.next(), marked.next())
+            && let Some(c) =
+                re!(r"(?i-u)^\s*(?:[0-9]+|S):\s*([0-9]{1,5})\s*MHz\s*\*\s*$").captures(line)
+            && let Ok(mhz) = c[1].parse::<u32>()
+        {
+            g.sensors.push(Sensor::new(
+                key.clone(),
+                &format!("{label} clock (DPM)"),
+                Clock,
+                Ok(f64::from(mhz)),
+                "reading",
+                &format!("amdgpu/{key}"),
+            ));
+        }
     }
 }
 
@@ -360,7 +419,15 @@ struct Adapter {
     card: Option<PathBuf>,
 }
 
-pub(super) fn collect(c: &mut Collector, groups: &mut Vec<Group>) {
+#[derive(Default)]
+pub(super) struct Product {
+    pub name: String,
+    pub vram_mib: Option<f64>,
+}
+pub(super) type Products = BTreeMap<String, Product>;
+
+pub(super) fn collect(c: &mut Collector, groups: &mut Vec<Group>) -> Products {
+    let mut products = Products::new();
     let root = &c.root;
     platform(root, groups);
     let mut devices = BTreeMap::<String, Adapter>::new();
@@ -433,6 +500,12 @@ pub(super) fn collect(c: &mut Collector, groups: &mut Vec<Group>) {
         let mut model = format!("{} GPU", brand(&d.vendor));
         if !d.device.as_os_str().is_empty() {
             let code = text(d.device.join("device")).to_ascii_lowercase();
+            if c.hardware.is_none() && d.vendor == "0x1002" {
+                let rev = text(d.device.join("revision")).to_ascii_lowercase();
+                if let Some(name) = c.amd.get(&format!("{code}:{rev}")) {
+                    products.entry(id.clone()).or_default().name = name.clone();
+                }
+            }
             match (d.vendor.as_str(), code.as_str()) {
                 ("0x102b", "0x0530") => model = "Matrox G200EV".into(),
                 ("0x102b", "0x0532") => model = "Matrox G200eW".into(),
@@ -467,6 +540,15 @@ pub(super) fn collect(c: &mut Collector, groups: &mut Vec<Group>) {
                 "0x10de" => {
                     if let Some(fields) = card {
                         nvidia(g, fields, &known);
+                        if c.hardware.is_none() {
+                            let product = products.entry(id.clone()).or_default();
+                            if !matches!(fields[1], "" | "N/A" | "[Not Supported]") {
+                                product.name = g.label.clone();
+                            }
+                            product.vram_mib = nvidia_value(fields[11], 1., 1e9).filter(|total| {
+                                nvidia_value(fields[10], 0., 1e9).is_none_or(|v| v <= *total)
+                            });
+                        }
                         if let Some(j) = g
                             .sensors
                             .iter()
@@ -507,4 +589,5 @@ pub(super) fn collect(c: &mut Collector, groups: &mut Vec<Group>) {
         }
     }
     extra_nvidia_draw(c, groups, &missing);
+    products
 }
