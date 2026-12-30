@@ -622,6 +622,34 @@ pub fn modules(inv: &Inventory, width: usize) -> Vec<Line> {
         let mut line = Line::new(format!("  {header}"), Tone::Device);
         line.detail = header;
         lines.push(line);
+        if let Some(rev) = &d.module_revision {
+            wrap(&mut lines, &format!("Module rev. {rev}"), width);
+        }
+        if let Some(c) = &d.dram {
+            let density = match c.density_mbit {
+                Some(n) if n >= 1024 => format!("{} Gbit", n / 1024),
+                Some(n) => format!("{n} Mbit"),
+                None => String::new(),
+            };
+            let mut info = vec!["DRAM".to_owned()];
+            if !c.manufacturer.is_empty() {
+                info.push(c.manufacturer.into());
+            }
+            if !c.stepping.is_empty() {
+                info.push(format!("stepping {}", c.stepping));
+            }
+            let desc = fields(&[&info.join(" "), &density, &c.organization]);
+            wrap(&mut lines, &desc, width);
+            let die = if c.die.is_empty() {
+                "Die unknown".to_owned()
+            } else {
+                format!("{} ({})", c.die, c.confidence)
+            };
+            wrap(&mut lines, &format!("{die} · {}", c.evidence), width);
+            if !c.note.is_empty() {
+                wrap(&mut lines, &format!("OC history: {}", c.note), width);
+            }
+        }
         for p in &d.profiles {
             let (cas, rcd, rp, ras) = p.cycles;
             let name = if p.kind == "expo" {

@@ -211,6 +211,14 @@ The [Linux sensor ABI](https://docs.kernel.org/hwmon/sysfs-interface.html) and
 [NVIDIA query interface](https://docs.nvidia.com/deploy/nvidia-smi/) expose
 only what the hardware, drivers and current user allow.
 
+## DRAM chip identification
+
+**Memory** (`4`) and `--memory --json` separate the module maker from the DRAM
+chips. A supported SPD match includes the chip family, confidence, evidence and
+a historical overclocking note. To look up a chip marking without reading any
+sensors, run `rusty-hwinfo --dram-ic W942508BH-5`. The catalog is built into
+the binary. See [DRAM markings and confidence](docs/dram-ics.md).
+
 ## What the numbers mean
 
 - **Power:** Sources include `hwmon`, `powercap`, `power_supply` and NVIDIA SMI.

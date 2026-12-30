@@ -15,6 +15,30 @@ fn snapshot_is_structured_and_safe_for_pipes() {
 }
 
 #[test]
+fn dram_lookup_is_offline_and_exact() {
+    for (code, die) in [
+        ("04213X8810B", "B-die"),
+        ("8810C", "C-die"),
+        ("8821C", "CJR"),
+        ("W942508BH-5", "BH-5"),
+        ("d9gmh", "D9GMH"),
+        ("xx8810C", ""),
+        ("04213XD9GMH", ""),
+    ] {
+        let raw = cli(&["--dram-ic", code]);
+        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["die"], die);
+        assert!(!raw.contains("xx8810C"));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_rusty-hwinfo"))
+        .args(["--dram-ic", "8810B", "--memory"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+}
+
+#[test]
 fn memory_is_a_separate_inventory() {
     let run = Command::new(env!("CARGO_BIN_EXE_rusty-hwinfo"))
         .args(["--json", "--modules"])

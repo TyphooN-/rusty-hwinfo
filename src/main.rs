@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 const HELP: &str = "Rusty HWInfo — read-only Linux hardware monitor
 Usage: rusty-hwinfo [--memory | --modules | --cpu | --graphics | --hardware] [--once | --json]
+       rusty-hwinfo --dram-ic CODE   Look up a chip marking or G.Skill 042 suffix offline (JSON)
   --memory     DRAM sensors, DDR1–DDR5 timings where available, firmware and SPD
   --modules    Alias for --memory; JSON keeps the inventory-only format
   --cpu        CPU identification, caches, sensors and package power domains
@@ -74,7 +75,22 @@ fn report(json: bool, view: View) -> io::Result<()> {
 }
 fn app() -> io::Result<ExitCode> {
     let (mut view, mut once, mut json) = (None, false, false);
-    for arg in std::env::args_os().skip(1) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--dram-ic") {
+        let Some(code) = args
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .filter(|s| args.len() == 2 && !s.starts_with("--"))
+        else {
+            eprintln!("rusty-hwinfo: expected --dram-ic CODE alone");
+            return Ok(ExitCode::from(2));
+        };
+        let mut out = io::stdout().lock();
+        serde_json::to_writer(&mut out, &sensors::memory::dram_lookup(code))?;
+        writeln!(out)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    for arg in args {
         match arg.to_str() {
             Some("--modules" | "--memory") if view.is_none() => view = Some(View::Memory),
             Some("--hardware") if view.is_none() => view = Some(View::Hardware),

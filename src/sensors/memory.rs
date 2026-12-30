@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod active_tests;
 mod controller;
+mod dram;
 mod spd;
+pub use dram::{Dram, dram_lookup};
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +44,10 @@ pub struct Spd {
     pub kind: &'static str,
     pub manufacturer: String,
     pub part: String,
+    #[serde(rename = "moduleRevision", skip_serializing_if = "Option::is_none")]
+    pub module_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dram: Option<Dram>,
     pub profiles: Vec<Profile>,
 }
 #[derive(Serialize)]

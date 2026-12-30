@@ -559,16 +559,17 @@ fn decode(d: &[u8], addr: &str) -> Option<Spd> {
     while matches!(part.last(), Some(0 | 32 | 255)) {
         part = &part[..part.len() - 1];
     }
-    let part = if part.is_ascii() {
-        label(&String::from_utf8_lossy(part))
-    } else {
-        String::new()
-    };
+    let raw = std::str::from_utf8(part)
+        .ok()
+        .filter(|s| s.is_ascii())
+        .unwrap_or_default();
     Some(Spd {
         address: addr.into(),
         kind,
         manufacturer: manufacturer.into(),
-        part,
+        part: label(raw),
+        module_revision: (signature == 12 && d[349] != 255).then(|| format!("0x{:02X}", d[349])),
+        dram: dram::identify(d, manufacturer, raw, &profiles),
         profiles,
     })
 }
@@ -607,6 +608,45 @@ mod tests {
     fn integer_cycles(p: &Profile) -> [u32; 4] {
         let mut value = serde_json::to_value(p).unwrap();
         serde_json::from_value(value["cycles"].take()).unwrap()
+    }
+
+    #[test]
+    fn dram_identity_requires_corroboration() {
+        let mut d = [0; 512];
+        d[..5].copy_from_slice(&[0x23, 17, 12, 2, 0x85]);
+        d[12..14].copy_from_slice(&[1, 3]);
+        d[320..322].copy_from_slice(&[128, 206]);
+        d[329..345].copy_from_slice(b"M378A1K43BB2-CRC");
+        d[349..353].copy_from_slice(&[67, 128, 206, 0]);
+        seal(&mut d, 126);
+        let read = |d: &[u8]| serde_json::to_value(decode(d, "1-0050").unwrap()).unwrap();
+        let a = read(&d);
+        assert_eq!(a["dram"]["die"], "B-die");
+        assert_eq!(a["dram"]["stepping"], "0x00");
+        let inv = Inventory {
+            spd: vec![decode(&d, "1-0050").unwrap()],
+            ..Inventory::default()
+        };
+        let text = crate::display::modules(&inv, 80)
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for label in ["B-die", "1Rx8", "high", "tRFC", "8 Gbit"] {
+            assert!(text.contains(label), "{text}");
+        }
+        d[329..345].copy_from_slice(b"M378A1K43CB2-CTD");
+        d[352] = 255;
+        assert_eq!(read(&d)["dram"]["die"], "C-die");
+        assert_eq!(read(&d)["dram"]["stepping"], "");
+        for code in [173, 78] {
+            d[351] = code;
+            assert_eq!(read(&d)["dram"]["confidence"], "unknown");
+        }
+        d[351] = 206;
+        d[12] = 9;
+        seal(&mut d, 126);
+        assert_eq!(read(&d)["dram"]["die"], "");
     }
 
     fn ddr1_image() -> [u8; 256] {
