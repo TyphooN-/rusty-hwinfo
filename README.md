@@ -1,8 +1,12 @@
-# rusty-hwinfo
+# ![Rusty HWInfo](docs/assets/rusty-hwinfo.svg)
 
-A read-only Linux hardware monitor with a terminal interface, JSON reports and
-an optional native desktop app. Both binaries use the same Rust collectors.
-The terminal app works without a desktop, Python or Omarchy.
+Rusty HWInfo is a read-only Linux hardware monitor with a terminal interface,
+JSON reports and an optional native desktop app. Both binaries use the same
+Rust collectors. The terminal app works without a desktop, Python or Omarchy.
+
+[Install and run](#install-and-run) · [Terminal controls](#terminal-views-and-controls) · [Desktop app](#desktop-app-optional)
+
+[![Electrical view in an 80×24 terminal showing CPU package power, voltages and per-core clocks](docs/assets/terminal.png)](docs/assets/terminal.png)
 
 ## Install and run
 
@@ -48,6 +52,8 @@ The window opens on **All sensors**. Select a reading for its source and a
 graph of up to 180 samples. Choose a sampling interval from 0.5 to 5 seconds
 (default 1.5). Use **Details** for hardware information and **Sensors** for live
 values. In a narrow window the page menu replaces the sidebar.
+
+[![Rusty HWInfo on All sensors, showing the source of each reading and a graph of estimated CPU and GPU power](docs/assets/desktop.png)](docs/assets/desktop.png)
 
 | Key | Action |
 | --- | --- |
