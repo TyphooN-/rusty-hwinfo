@@ -82,10 +82,80 @@ fn idrac_legacy_thermal_and_power_use_measured_values_only() {
             ["voltage", 1.025],
             ["power", 150.0],
             ["power", 129.0],
-            ["voltage", 230.0]
+            ["voltage", 230.0],
+            ["percent", 86.0]
         ])
     );
     assert_ne!(rows[6]["label"], rows[7]["label"]);
+    assert_eq!(rows[9]["label"], "PS 1 efficiency (calc)");
+}
+
+#[test]
+fn redfish_efficiency_pairs_only_watts_from_one_supply() {
+    let power = json!({"PowerSupplies":[
+        {"Name":"PSU","MemberId":"A","PowerInputWatts":200,"PowerOutputWatts":175},
+        {"Name":"PSU","MemberId":"B","PowerInputWatts":30,"PowerOutputWatts":0},
+        {"Name":"PSU","MemberId":"C","PowerInputWatts":0,"PowerOutputWatts":0},
+        {"Name":"PSU","MemberId":"D","PowerInputWatts":20,"PowerOutputWatts":21},
+        {"Name":"PSU","MemberId":"E","PowerInputWatts":80,"PowerOutputWatts":null},
+        {"Name":"PSU","MemberId":"F","PowerInputWatts":40,"PowerOutputWatts":35,"Status":{"State":"Disabled"}},
+        {"Name":"PSU","MemberId":"G","PowerInputWatts":200,"PowerCapacityWatts":750,"EfficiencyPercent":95},
+        {"Name":"PSU","MemberId":"H","PowerOutputWatts":180},
+        {"Name":"PSU","MemberId":"I","PowerInputWatts":"200","PowerOutputWatts":150}
+    ]});
+    let rows = redfish("1", false, |p| {
+        Some(if p.ends_with("/Power") {
+            power.clone()
+        } else {
+            json!({})
+        })
+    })
+    .unwrap();
+    let pairs: Vec<_> = rows
+        .iter()
+        .filter(|r| matches!(r.kind, Metric::Percent))
+        .map(|r| (r.id.as_str(), r.value))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("efficiency.A", Some(87.5)),
+            ("efficiency.B", Some(0.0)),
+            ("efficiency.C", None),
+            ("efficiency.D", None),
+            ("efficiency.E", None),
+            ("efficiency.F", None),
+        ]
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.id == "output.D" && r.value == Some(21.))
+    );
+}
+
+#[test]
+fn redfish_efficiency_uses_only_spare_rows_after_measured_watts() {
+    let mut supplies = vec![
+        json!({"Name":"PSU","PowerInputWatts":50,"PowerOutputWatts":50}),
+        json!({"Name":"PSU","PowerInputWatts":200,"PowerOutputWatts":180}),
+    ];
+    let sample =
+        |psus: &[Value]| redfish("1", false, |_| Some(json!({"PowerSupplies":psus}))).unwrap();
+    let rows = sample(&supplies);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[4].id, "efficiency.PSU");
+    assert_eq!(rows[4].value, Some(100.));
+    assert_eq!(rows[5].id, "efficiency.PSU.2");
+    assert_eq!(rows[5].value, Some(90.));
+
+    supplies.extend((0..253).map(|i| json!({"Name": format!("Extra{i}"),"PowerInputWatts":10})));
+    for extra in [251, 252] {
+        let rows = sample(&supplies[..2 + extra]);
+        assert_eq!(rows.len(), 256);
+        assert_eq!(rows[3 + extra].value, Some(10.));
+        assert_eq!(rows[255].id.starts_with("efficiency."), extra == 251);
+    }
+    assert_eq!(sample(&supplies).len(), 257); // Raw overflow must still fail publication.
 }
 
 #[test]

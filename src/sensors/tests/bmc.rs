@@ -53,6 +53,38 @@ fn bmc_rows_stay_separate_and_repeated_frames_count_once() {
 }
 
 #[test]
+fn redfish_efficiency_is_electrical_but_fan_percent_is_not() {
+    use crate::model::{Model, Row, View};
+    let t = Tree::new();
+    let mut doc = frame();
+    doc["protocol"] = json!("redfish");
+    doc["sensors"] = json!([
+        {"id":"efficiency.A","label":"PS 1 efficiency (calc)","kind":"percent","value":87.5},
+        {"id":"fan.B","label":"Fan","kind":"percent","value":40}
+    ]);
+    save(&t, &doc.to_string());
+    let mut c = Collector::at(t.0.path());
+    let mut m = Model::default();
+    m.update(c.snapshot());
+    m.update(c.snapshot());
+    let sensors = &m.snapshot.groups[0].sensors;
+    assert_eq!(
+        crate::display::value(&sensors[0], sensors[0].value),
+        "87.5 %"
+    );
+    assert_eq!(crate::display::value(&sensors[1], sensors[1].value), "40 %");
+    assert_eq!(m.view_counts(), (1, 1));
+    let rows = m.rows();
+    let [Row::Group(_, 1), Row::Sensor(g, r, _)] = rows[..] else {
+        panic!("expected just the efficiency row");
+    };
+    assert_eq!(r.id, "efficiency.A");
+    assert_eq!(m.stats(g, r).unwrap().count, 1);
+    m.view = View::All;
+    assert_eq!(m.view_counts(), (2, 1));
+}
+
+#[test]
 fn bmc_invalid_or_unsafe_frame_is_not_telemetry() {
     let t = Tree::new();
     let good = frame();

@@ -106,7 +106,7 @@ impl View {
                 matches!(
                     r.kind,
                     Power | Limit | Voltage | Vid | Current | CpuClock | Availability
-                )
+                ) || r.is_psu_efficiency()
             }
             Self::Temperature => r.kind == Temperature,
             Self::Hardware => false,

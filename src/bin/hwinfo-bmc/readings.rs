@@ -95,6 +95,22 @@ pub fn ipmi(text: &str) -> Vec<Row> {
 
 fn reading(rows: &mut Vec<Row>, item: &Value, key: &str, field: &str, suffix: &str, kind: Metric) {
     let Some(raw) = item.get(field) else { return };
+    let value = match item["Status"]["State"].as_str() {
+        Some("Enabled") | None if raw.is_number() || raw.is_null() => raw.as_f64(),
+        Some("Enabled") | None => return,
+        _ => None,
+    };
+    redfish_row(rows, item, key, suffix, kind, value);
+}
+
+fn redfish_row(
+    rows: &mut Vec<Row>,
+    item: &Value,
+    key: &str,
+    suffix: &str,
+    kind: Metric,
+    value: Option<f64>,
+) {
     let Some(name) = item["Name"].as_str().or_else(|| item["Id"].as_str()) else {
         return;
     };
@@ -102,11 +118,6 @@ fn reading(rows: &mut Vec<Row>, item: &Value, key: &str, field: &str, suffix: &s
         .as_str()
         .or_else(|| item["Id"].as_str())
         .unwrap_or(name);
-    let value = match item["Status"]["State"].as_str() {
-        Some("Enabled") | None if raw.is_number() || raw.is_null() => raw.as_f64(),
-        Some("Enabled") | None => return,
-        _ => None,
-    };
     push(
         rows,
         &format!("{key}.{member}"),
@@ -200,7 +211,9 @@ pub fn redfish(
         for v in items(&power, "Voltages") {
             reading(&mut rows, v, "volts", "ReadingVolts", "", Metric::Voltage);
         }
+        let mut efficiencies = vec![];
         for ps in items(&power, "PowerSupplies") {
+            let start = rows.len();
             reading(
                 &mut rows,
                 ps,
@@ -217,6 +230,23 @@ pub fn redfish(
                 " output",
                 Metric::Power,
             );
+            // Pair only accepted readings from this member, never by name or ID.
+            if let [input, output] = &rows[start..] {
+                let value = match (input.value, output.value) {
+                    (Some(ac), Some(dc)) if ac > 0. && (0.0..=ac).contains(&dc) => {
+                        Some(dc / ac * 100.)
+                    }
+                    _ => None,
+                };
+                redfish_row(
+                    &mut efficiencies,
+                    ps,
+                    "efficiency",
+                    " efficiency (calc)",
+                    Metric::Percent,
+                    value,
+                );
+            }
             reading(
                 &mut rows,
                 ps,
@@ -226,6 +256,9 @@ pub fn redfish(
                 Metric::Voltage,
             );
         }
+        // Measurements take priority. Do not hide an overflowing raw frame.
+        efficiencies.truncate(MAX_ROWS.saturating_sub(rows.len()));
+        rows.extend(efficiencies);
     }
     Some(rows)
 }

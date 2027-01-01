@@ -28,7 +28,7 @@ read -r input; [[ $input == transport-fixture ]]
 for arg; do case "$arg" in --insecure|--location|-k|-L|--user|-u) exit 43;; esac; done
 case "${!#}" in
   https://board.invalid/redfish/v1/Chassis/1/Thermal) printf '{"Fans":[{"Name":"FAN1","ReadingUnits":"RPM","Reading":0}]}\n200' ;;
-  https://board.invalid/redfish/v1/Chassis/1/Power) printf '{"PowerControl":[{"Name":"Chassis","PowerConsumedWatts":160}]}\n200' ;;
+  https://board.invalid/redfish/v1/Chassis/1/Power) printf '{"PowerControl":[{"Name":"Chassis","PowerConsumedWatts":160}],"PowerSupplies":[{"Name":"PS 1","MemberId":"A","PowerInputWatts":200,"PowerOutputWatts":175}]}\n200' ;;
   https://board.invalid/redfish/v1/Chassis/1/Sensors) printf '{"Members":[{"@odata.id":"/redfish/v1/Chassis/1/Sensors/2"}]}\n200' ;;
   https://board.invalid/redfish/v1/Chassis/1/Sensors/2) printf '{"Name":"DIMM B1","ReadingType":"Temperature","ReadingUnits":"Cel","Reading":40}\n200' ;;
   https://board.invalid/redfish/v1/Chassis/2/Thermal) printf '{}\n302' ;;
@@ -49,7 +49,8 @@ run=(bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr/lib /usr/li
 "${run[@]}" /sample ipmi rack1 board.invalid observer /work/input
 "${run[@]}" /reader --once | grep -F 'BMC · rack1 · IPMI 2.0'
 "${run[@]}" /sample redfish rack1 board.invalid 1 /work/input
-"${run[@]}" /reader --json | jq -e '[.groups[] | select(.kind=="bmc") | .sensors[].value] == [160,0]' >/dev/null
+"${run[@]}" /reader --json | jq -e '[.groups[] | select(.kind=="bmc") | .sensors[].value] == [200,175,160,0,87.5] and
+    any(.groups[].sensors[]; .id=="efficiency.A" and .kind=="percent" and .method=="bmc" and .sampleMs > 0)' >/dev/null
 "${run[@]}" /sample redfish-sensors rack1 board.invalid 1 /work/input
 "${run[@]}" /reader --json | jq -e '[.groups[] | select(.kind=="bmc") | .sensors[].value] == [40]' >/dev/null
 cache="$work/user/hwinfo-bmc/sensors.json"

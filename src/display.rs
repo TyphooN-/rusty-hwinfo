@@ -37,6 +37,7 @@ pub fn value(r: &Sensor, n: Option<f64>) -> String {
         Kind::Fan => format!("{v:.0} RPM"),
         Kind::CpuClock if r.method == "bus_clock" => format!("{v:.2} MHz"),
         Kind::CpuClock | Kind::Clock => format!("{v:.0} MHz"),
+        Kind::Percent if r.is_psu_efficiency() => format!("{v:.1} %"),
         Kind::Percent => format!("{v:.0} %"),
         Kind::Availability => "—".into(),
         Kind::Mib => format!("{v:.0} MiB"),

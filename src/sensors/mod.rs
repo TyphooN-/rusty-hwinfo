@@ -55,6 +55,10 @@ pub struct Sensor {
 
 type Reading = Result<f64, &'static str>;
 impl Sensor {
+    pub(crate) fn is_psu_efficiency(&self) -> bool {
+        self.kind == Kind::Percent && self.method == "bmc" && self.id.starts_with("efficiency.")
+    }
+
     pub fn new(
         id: impl Into<String>,
         label: &str,
