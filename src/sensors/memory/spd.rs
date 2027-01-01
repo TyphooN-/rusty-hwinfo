@@ -906,6 +906,23 @@ mod tests {
     }
 
     #[test]
+    fn health_ddr5_samsung_requires_chip_id_and_geometry() {
+        let mut d = ddr5_image();
+        d[6] = 32;
+        d[235] = 0x22;
+        d[512..514].copy_from_slice(&[128, 206]);
+        let part = b"M323R2GA3BB0-CQKOD";
+        d[521..521 + part.len()].copy_from_slice(part);
+        for (density, chip, die) in [(4, 206, "B-die"), (5, 206, ""), (4, 173, "")] {
+            d[4] = density;
+            d[552..555].copy_from_slice(&[128, chip, 255]);
+            seal(&mut d, 510);
+            let module = serde_json::to_value(decode(&d, "1-0050").unwrap()).unwrap();
+            assert_eq!(module["dram"]["die"], die);
+        }
+    }
+
+    #[test]
     fn ddr5_units_nck_floors_and_versioned_fields() {
         let mut d = ddr5_image();
         let p = serde_json::to_value(decode(&d, "").unwrap().profiles).unwrap();

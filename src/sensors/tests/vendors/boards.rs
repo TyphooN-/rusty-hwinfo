@@ -242,8 +242,13 @@ fn device_names_are_not_board_evidence() {
     assert_eq!(groups[0].label, "ASUS ROG");
     assert_eq!(groups[0].sensors[0].value, None);
     for chip in chips.split_whitespace() {
-        let g = groups.iter().find(|g| g.label == chip).unwrap();
-        assert_eq!((g.kind, g.sensors.len()), ("other", 2), "{chip}");
+        let (kind, name) = if chip == "corsairpsu" {
+            ("supply", "Corsair PSU")
+        } else {
+            ("other", chip)
+        };
+        let g = groups.iter().find(|g| g.label == name).unwrap();
+        assert_eq!((g.kind, g.sensors.len()), (kind, 2), "{chip}");
     }
 }
 

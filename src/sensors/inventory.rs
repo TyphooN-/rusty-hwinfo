@@ -323,6 +323,140 @@ impl Scan<'_> {
         out
     }
 
+    // Sibling CPUs can repeat core and package notifications. Keep the
+    // largest observed value per counter, breaking ties by logical CPU ID.
+    fn throttle(&mut self) {
+        const METRICS: [(&str, &str, &str); 8] = [
+            ("core_throttle_count", "Core thermal events", ""),
+            ("core_throttle_total_time_ms", "Core thermal time", " ms"),
+            ("core_throttle_max_time_ms", "Core longest event", " ms"),
+            ("core_power_limit_count", "Core power limit events", ""),
+            ("package_throttle_count", "Package thermal events", ""),
+            (
+                "package_throttle_total_time_ms",
+                "Package thermal time",
+                " ms",
+            ),
+            (
+                "package_throttle_max_time_ms",
+                "Package longest event",
+                " ms",
+            ),
+            (
+                "package_power_limit_count",
+                "Package power limit events",
+                "",
+            ),
+        ];
+        let mut peaks = [None; METRICS.len()];
+        for cpu in self.paths("devices/system/cpu") {
+            let Some(id) = super::name(&cpu)
+                .strip_prefix("cpu")
+                .filter(|s| s.len() <= 6)
+                .and_then(|s| decimal(s, 0, 999999))
+            else {
+                continue;
+            };
+            let dir = cpu.join("thermal_throttle");
+            for ((file, _, _), peak) in METRICS.iter().zip(&mut peaks) {
+                if let Some(value) = decimal(&self.read(&dir, file), 0, u64::MAX) {
+                    *peak = (*peak).max(Some((value, std::cmp::Reverse(id))));
+                }
+            }
+        }
+        let mut s = Section::new("cpu", "CPU throttle history (max per counter)");
+        for ((_, key, unit), peak) in METRICS.into_iter().zip(peaks) {
+            if let Some((value, std::cmp::Reverse(id))) = peak {
+                s.put(key, format!("{value}{unit} (CPU {id})"));
+            }
+        }
+        self.add(s);
+    }
+
+    fn edac(&mut self) {
+        const BASE: &str = "devices/system/edac/mc";
+        for mc in self.paths(BASE) {
+            let name = super::name(&mc);
+            if !re!(r"^mc[0-9]{1,4}$").is_match(name) {
+                continue;
+            }
+            let title = format!("EDAC memory errors {name}");
+            let mut s = Section::new("memory", &title);
+            for (key, file) in [("Corrected", "ce_count"), ("Uncorrected", "ue_count")] {
+                if let Some(n) = decimal(&self.read(&mc, file), 0, u64::MAX) {
+                    s.put(key, n.to_string());
+                }
+            }
+            if let Some(n) = decimal(&self.read(&mc, "seconds_since_reset"), 0, u64::MAX) {
+                s.put("Time since reset", format!("{n} s"));
+            }
+            for slot in self.paths(&format!("{BASE}/{name}")) {
+                let Some(parts) = re!(r"^(dimm|rank)([0-9]{1,6})$").captures(super::name(&slot))
+                else {
+                    continue;
+                };
+                let kind = if &parts[1] == "dimm" { "DIMM" } else { "Rank" };
+                let key = format!("{kind} {}", &parts[2]);
+                let ce = decimal(&self.read(&slot, "dimm_ce_count"), 0, u64::MAX);
+                let ue = decimal(&self.read(&slot, "dimm_ue_count"), 0, u64::MAX);
+                if ce.is_none() && ue.is_none() {
+                    continue;
+                }
+                let label = self.read(&slot, "dimm_label");
+                // Don't split a slot across sections or lose the final DIMM.
+                let rows = usize::from(!label.is_empty())
+                    + usize::from(ce.is_some())
+                    + usize::from(ue.is_some());
+                if s.fields.len() + rows > 24 {
+                    self.add(s);
+                    s = Section::new("memory", format!("{title} (continued)"));
+                }
+                s.put(&key, label);
+                if let Some(n) = ce {
+                    s.put(&format!("{key} corrected"), n.to_string());
+                }
+                if let Some(n) = ue {
+                    s.put(&format!("{key} uncorrected"), n.to_string());
+                }
+            }
+            if s.fields.iter().any(|[k, _]| k != "Time since reset") {
+                self.add(s);
+            }
+        }
+    }
+
+    fn aer(&mut self, pci: &[PathBuf]) {
+        const SEVERITIES: [(&str, &str, &str); 3] = [
+            ("Correctable", "correctable", "cor"),
+            ("Non-fatal", "nonfatal", "nonfatal"),
+            ("Fatal", "fatal", "fatal"),
+        ];
+        for dev in pci {
+            if !self.awake(dev, true) {
+                continue;
+            }
+            let mut s = Section::new("pci", format!("PCIe AER errors {}", super::name(dev)));
+            // A message can set several bits. Only TOTAL_ERR_* counts messages.
+            for (key, file, code) in SEVERITIES {
+                let raw = self.read(dev, &format!("aer_dev_{file}"));
+                let total = format!("TOTAL_ERR_{}", code.to_ascii_uppercase());
+                if let Some(n) = property(&raw, &total, u64::MAX).filter(|&n| n > 0) {
+                    s.put(key, n.to_string());
+                }
+            }
+            for (key, _, code) in SEVERITIES {
+                let raw = self.read(dev, &format!("aer_rootport_total_err_{code}"));
+                if let Some(n) = decimal(&raw, 1, u64::MAX) {
+                    s.put(
+                        &format!("Root port {}", key.to_ascii_lowercase()),
+                        n.to_string(),
+                    );
+                }
+            }
+            self.add(s);
+        }
+    }
+
     fn cpu(&mut self, system: &Path) {
         let base = self.sys.join("devices/system/cpu");
         let mut s = Section::new("cpu", "CPU capabilities and control");
@@ -521,12 +655,10 @@ struct Pci {
 }
 
 impl Scan<'_> {
-    fn devices(&mut self) -> Vec<Pci> {
+    fn devices(&mut self, pci: &[PathBuf]) -> Vec<Pci> {
         let mut slots = std::collections::BTreeMap::new();
-        for path in self.paths("bus/pci/devices") {
-            if pci_slot(super::name(&path)) {
-                slots.insert(super::name(&path).to_owned(), (path, None));
-            }
+        for path in pci {
+            slots.insert(super::name(path).to_owned(), (path.to_owned(), None));
         }
         for card in self.paths("class/drm") {
             if re!(r"^card[0-9]{1,5}$").is_match(super::name(&card))
@@ -1243,7 +1375,15 @@ pub(super) fn collect(system: &Path, products: &super::gpu::Products) -> (Vec<Se
     scan.system();
     scan.cpu(system);
     scan.board();
-    let devices = scan.devices();
+    scan.throttle();
+    scan.edac();
+    // AER also covers bridges outside the selected PCI inventory roles.
+    let pci: Vec<_> = scan
+        .paths("bus/pci/devices")
+        .into_iter()
+        .filter(|p| pci_slot(super::name(p)))
+        .collect();
+    let devices = scan.devices(&pci);
     scan.pci(&devices, "gpu");
     scan.compute(&devices);
     scan.displays();
@@ -1254,6 +1394,7 @@ pub(super) fn collect(system: &Path, products: &super::gpu::Products) -> (Vec<Se
     scan.audio();
     scan.usb();
     scan.batteries();
+    scan.aer(&pci);
     scan.pci(&devices, "pci");
 
     (scan.sections, scan.truncated)
@@ -1288,6 +1429,170 @@ mod tests {
     #[test]
     fn empty_hardware_is_omitted() {
         assert!(Rig::new().snapshot().get("hardware").is_none());
+    }
+
+    #[test]
+    fn health_edac_uses_real_slot_indices_and_preserves_zero() {
+        let t = Rig::new();
+        let base = "devices/system/edac/mc/mc3";
+        t.put(
+            base,
+            &[
+                ("ce_count", "7"),
+                ("ue_count", "0"),
+                ("seconds_since_reset", "96"),
+            ],
+        );
+        t.put(
+            &format!("{base}/dimm5"),
+            &[
+                ("dimm_label", "Channel A"),
+                ("dimm_ce_count", "3"),
+                ("dimm_ue_count", "0"),
+            ],
+        );
+        t.put(
+            &format!("{base}/rank9"),
+            &[("dimm_label", "aa:bb:cc:dd:ee:ff"), ("dimm_ue_count", "1")],
+        );
+        t.put(
+            &format!("{base}/dimm6"),
+            &[("dimm_label", "label only"), ("dimm_ce_count", "-1")],
+        );
+        t.put(&format!("{base}x"), &[("ce_count", "11")]);
+        assert_eq!(
+            t.snapshot()["hardware"],
+            json!([{
+                "kind":"memory", "title":"EDAC memory errors mc3", "fields":[
+                    ["Corrected","7"],["Uncorrected","0"],["Time since reset","96 s"],
+                    ["DIMM 5","Channel A"],["DIMM 5 corrected","3"],["DIMM 5 uncorrected","0"],
+                    ["Rank 9 uncorrected","1"]]
+            }])
+        );
+    }
+
+    #[test]
+    fn health_edac_keeps_the_last_slot_on_large_controllers() {
+        let t = Rig::new();
+        let base = "devices/system/edac/mc/mc0";
+        t.put(
+            base,
+            &[
+                ("ce_count", "0"),
+                ("ue_count", "1"),
+                ("seconds_since_reset", "4"),
+            ],
+        );
+        for i in 0..8 {
+            t.put(
+                &format!("{base}/dimm{i}"),
+                &[
+                    ("dimm_ce_count", "0"),
+                    ("dimm_ue_count", if i == 7 { "1" } else { "0" }),
+                    ("dimm_label", &format!("Slot {i}")),
+                ],
+            );
+        }
+        let data = t.snapshot();
+        assert_eq!(data["truncated"], false);
+        assert_eq!(
+            data["hardware"][1]["fields"][2],
+            json!(["DIMM 7 uncorrected", "1"])
+        );
+    }
+
+    #[test]
+    fn health_aer_uses_named_message_totals_and_separate_root_port_counts() {
+        let t = Rig::new();
+        t.put(
+            "bus/pci/devices/0001:04:1f.2",
+            &[
+                (
+                    "aer_dev_correctable",
+                    "Receiver Error 4\nBad TLP 3\nTOTAL_ERR_COR 5\n",
+                ),
+                ("aer_dev_nonfatal", "TOTAL_ERR_NONFATAL 0"),
+                ("aer_dev_fatal", "TOTAL_ERR_FATAL 1"),
+                ("aer_rootport_total_err_cor", "8"),
+                ("aer_rootport_total_err_nonfatal", "2"),
+            ],
+        );
+        t.put(
+            "bus/pci/devices/0000:00:20.0",
+            &[("aer_dev_fatal", "TOTAL_ERR_FATAL 7")],
+        );
+        t.put(
+            "bus/pci/devices/0000:04:01.0",
+            &[("aer_dev_correctable", "TOTAL_ERR_COR 0")],
+        );
+        assert_eq!(
+            t.snapshot()["hardware"],
+            json!([{
+                "kind":"pci", "title":"PCIe AER errors 0001:04:1f.2", "fields":[
+                    ["Correctable","5"],["Fatal","1"],["Root port correctable","8"],["Root port non-fatal","2"]]
+            }])
+        );
+    }
+
+    #[test]
+    fn health_ignores_malformed_or_unreadable_counters() {
+        let t = Rig::new();
+        let mc = t.put(
+            "devices/system/edac/mc/mc0",
+            &[
+                ("seconds_since_reset", "9"),
+                ("ue_count", "18446744073709551616"),
+            ],
+        );
+        std::os::unix::fs::symlink(mc.join("seconds_since_reset"), mc.join("ce_count")).unwrap();
+        let pci = "bus/pci/devices/0000:00:01.0";
+        t.put(
+            pci,
+            &[
+                (
+                    "aer_dev_correctable",
+                    "Bad TLP 1\nTOTAL_ERR_COR 1\nTOTAL_ERR_COR 2",
+                ),
+                ("aer_dev_nonfatal", "TOTAL_ERR_FATAL 6"),
+                ("aer_dev_fatal", "Bad DLLP 3\nTOTAL_ERR_FATAL 2 trailing"),
+                ("aer_rootport_total_err_cor", "-4"),
+            ],
+        );
+        assert!(t.snapshot().get("hardware").is_none());
+        t.put(pci, &[("aer_dev_fatal", "TOTAL_ERR_FATAL 8")]);
+        t.put(&format!("{pci}/power"), &[("runtime_status", "suspended")]);
+        assert!(t.snapshot().get("hardware").is_none());
+    }
+
+    #[test]
+    fn health_throttle_peaks_do_not_sum_broadcast_counters() {
+        let t = Rig::new();
+        for cpu in [2, 10] {
+            t.put(
+                &format!("devices/system/cpu/cpu{cpu}/thermal_throttle"),
+                &[
+                    ("package_throttle_count", "5"),
+                    ("core_throttle_count", &cpu.to_string()),
+                    ("core_throttle_total_time_ms", "9"),
+                    ("package_throttle_max_time_ms", "0"),
+                    ("core_power_limit_count", "-2"),
+                    ("package_power_limit_count", "4"),
+                ],
+            );
+        }
+        t.put(
+            "devices/system/cpu/cpu0extra/thermal_throttle",
+            &[("core_throttle_count", "999")],
+        );
+        assert_eq!(
+            t.snapshot()["hardware"],
+            json!([{
+                "kind":"cpu", "title":"CPU throttle history (max per counter)", "fields":[
+                    ["Core thermal events","10 (CPU 10)"],["Core thermal time","9 ms (CPU 2)"],
+                    ["Package thermal events","5 (CPU 2)"],["Package longest event","0 ms (CPU 2)"],
+                    ["Package power limit events","4 (CPU 2)"]]
+            }])
+        );
     }
 
     #[test]

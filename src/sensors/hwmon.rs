@@ -22,6 +22,26 @@ const MSI: [(&str, i64, i64); 15] = [
 ];
 
 fn label<'a>(chip: &str, stem: &str, kernel: &'a str) -> &'a str {
+    if chip == "corsairpsu" {
+        return match stem {
+            "in0" => "AC input voltage",
+            "curr1" => "AC input current",
+            "power1" => "PSU total power",
+            "temp1" => "PSU VRM temperature",
+            "temp2" => "PSU case temperature",
+            "fan1" => "PSU fan",
+            "in1" => "+12 V voltage",
+            "curr2" => "+12 V current",
+            "power2" => "+12 V power",
+            "in2" => "+5 V voltage",
+            "curr3" => "+5 V current",
+            "power3" => "+5 V power",
+            "in3" => "+3.3 V voltage",
+            "curr4" => "+3.3 V current",
+            "power4" => "+3.3 V power",
+            _ => kernel,
+        };
+    }
     if chip == "amdgpu" {
         return match stem {
             "in0" => "GPU core voltage (VDDGFX)",
@@ -255,6 +275,7 @@ fn device_group(c: &Collector, chip: &str, device: &Path, board: &str) -> Group 
         {
             ("cpu", c.cpu.clone())
         }
+        _ if chip == "corsairpsu" => ("supply", "Corsair PSU".into()),
         "mpt2sas" | "mpt3sas" | "mpi3mr" => ("storage", "SAS controller".into()),
         "nvme" | "drivetemp" => ("storage", text(device.join("model"))),
         s if board_monitor(&c.root, s, device, slot) => ("board", board.to_owned()),
@@ -555,7 +576,7 @@ pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Gro
         if used.contains(&g.id) {
             g.id.push_str(&format!(":{}", name(&path)));
         }
-        let sleeping = g.kind == "gpu" && gpu::sleeping(&device);
+        let sleeping = (g.kind == "gpu" || chip == "corsairpsu") && gpu::sleeping(&device);
         let files = entries(&path);
         let flags: HashSet<_> = files
             .iter()
@@ -645,7 +666,11 @@ pub(super) fn collect(c: &mut Collector, supplies: &HashSet<PathBuf>) -> Vec<Gro
         for (stem, modes) in channels {
             let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
             let (kind, div) = metric(prefix);
-            let kernel = text(path.join(format!("{stem}_label")));
+            let kernel = if sleeping && chip == "corsairpsu" {
+                String::new()
+            } else {
+                text(path.join(format!("{stem}_label")))
+            };
             let known = label(&chip, &stem, &kernel);
             let title = if known.is_empty() { &stem } else { known };
             let dimm = kind == Temperature && matches!(chip.as_str(), "jc42" | "spd5118");

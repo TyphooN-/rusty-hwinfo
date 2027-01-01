@@ -287,6 +287,69 @@ fn socket_local_pairing_requires_unambiguous_coretemp_devices() {
 }
 
 #[test]
+fn health_corsair_rails_and_total_do_not_enter_platform_power() {
+    let t = Tree::new();
+    t.put(
+        "class/powercap/intel-rapl:0",
+        &[("name", "package-0"), ("power_uw", "46000000")],
+    );
+    t.put(
+        "class/hwmon/hwmon0",
+        &[("name", "amdgpu"), ("power1_input", "15000000")],
+    );
+    let psu = "class/hwmon/hwmon1";
+    t.put(
+        psu,
+        &[
+            ("name", "corsairpsu"),
+            ("power1_input", "100500000"),
+            ("power1_label", "power total"),
+            ("power2_input", "85000000"),
+            ("power2_label", "power +12v"),
+            ("power3_input", "0"),
+            ("power4_input", "0"),
+            ("power4_fault", "1"),
+            ("in0_input", "230000"),
+            ("in0_label", "v_in"),
+            ("curr2_input", "7100"),
+        ],
+    );
+    let groups = t.read();
+    let g = groups.iter().find(|g| g.kind == "supply").unwrap();
+    assert_eq!(g.label, "Corsair PSU");
+    for (label, value) in [
+        ("PSU total power", Some(100.5)),
+        ("+12 V power", Some(85.)),
+        ("+5 V power", Some(0.)),
+        ("+3.3 V power", None),
+        ("AC input voltage", Some(230.)),
+        ("+12 V current", Some(7.1)),
+    ] {
+        assert_eq!(
+            g.sensors.iter().find(|r| r.label == label).unwrap().value,
+            value
+        );
+    }
+    assert_eq!(
+        groups
+            .iter()
+            .flat_map(|g| &g.sensors)
+            .find(|r| r.id == "total/system")
+            .unwrap()
+            .value,
+        Some(61.)
+    );
+    t.put(&format!("{psu}/power"), &[("runtime_status", "suspended")]);
+    assert!(
+        t.read()
+            .iter()
+            .filter(|g| g.kind == "supply")
+            .flat_map(|g| &g.sensors)
+            .all(|r| r.value.is_none())
+    );
+}
+
+#[test]
 fn acpi_meter_is_not_a_component_or_an_estimate() {
     let t = Tree::new();
     t.put(

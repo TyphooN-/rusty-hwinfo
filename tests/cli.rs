@@ -22,6 +22,10 @@ fn dram_lookup_is_offline_and_exact() {
         ("8821C", "CJR"),
         ("W942508BH-5", "BH-5"),
         ("d9gmh", "D9GMH"),
+        ("H5CGD8MGBDX021", "M-die"),
+        ("K4RAH086VB-BCQK", "B-die"),
+        ("D8BNJ", "Rev. A"),
+        ("H5CGD8MGBD", ""),
         ("xx8810C", ""),
         ("04213XD9GMH", ""),
     ] {
