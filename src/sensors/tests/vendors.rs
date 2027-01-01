@@ -534,7 +534,7 @@ fn counter_only_gpu_and_cpu_direct_precedence() {
     );
     let mut c = Collector::at(t.0.path());
     let first = c.snapshot().groups;
-    assert_eq!(first.len(), 2);
+    assert_eq!(first.len(), 3);
     assert!(
         first
             .iter()
@@ -545,16 +545,18 @@ fn counter_only_gpu_and_cpu_direct_precedence() {
     fs::write(gpu.join("energy1_input"), "14700000").unwrap();
     let g = c.snapshot().groups;
     assert_eq!(g[0].sensors[0].value, Some(0.));
-    assert_eq!(g[1].sensors[0].method, "counter");
-    assert!(g[1].sensors[0].value.unwrap() > 0.);
+    assert_eq!(g[2].sensors[0].method, "counter");
+    assert!(g[2].sensors[0].value.unwrap() > 0.);
     assert_eq!(
         find(&g[1], "Total GPU Power Draw").value,
-        g[1].sensors[0].value
+        g[2].sensors[0].value
     );
     fs::write(gpu.join("power1_average"), "1000000").unwrap();
     let g = c.snapshot().groups;
-    assert_eq!(g[1].sensors.len(), 2);
-    assert!(g[1].sensors.iter().all(|r| r.value == Some(1.)));
+    for group in &g[1..=2] {
+        assert_eq!(group.sensors.len(), 1);
+        assert_eq!(group.sensors[0].value, Some(1.));
+    }
 }
 
 #[test]
@@ -778,15 +780,15 @@ fn nvidia_extra_draw_is_optional_and_bound_to_pci_domain() {
         Some(|| Some("0001:42:00.0, 40, 30\n0000:42:00.0, 12.25, 10.5\n".into()));
     let g = c.snapshot().groups;
     assert_eq!(
-        find(&g[0], "GPU power").source,
+        find(&g[1], "GPU power").source,
         "nvidia-smi/power.draw.instant"
     );
     assert_eq!(find(&g[0], "Total GPU Power Draw").value, Some(12.25));
-    assert_eq!(find(&g[0], "GPU power limit").value, Some(120.));
-    assert_eq!(find(&g[1], "GPU power").value, Some(0.));
+    assert_eq!(find(&g[1], "GPU power limit").value, Some(120.));
+    assert_eq!(find(&g[2], "GPU power").value, Some(0.));
     c.nvidia_power_query = Some(|| Some("00000000:42:00.0, N/A, 10.5".into()));
     let g = c.snapshot().groups;
-    assert_eq!(find(&g[0], "GPU power").method, "driver_avg");
+    assert_eq!(find(&g[1], "GPU power").method, "driver_avg");
     assert_eq!(find(&g[0], "Total GPU Power Draw").value, Some(10.5));
     c.nvidia_power_query = Some(|| Some("0000:42:00.0, 1, 2\n".repeat(2)));
     assert_eq!(
@@ -794,11 +796,11 @@ fn nvidia_extra_draw_is_optional_and_bound_to_pci_domain() {
         None
     );
     c.nvidia_power_query = Some(|| panic!("retry too soon"));
-    assert_eq!(find(&c.snapshot().groups[0], "GPU power").value, None);
+    assert_eq!(find(&c.snapshot().groups[1], "GPU power").value, None);
     c.next_power_probe = std::time::Instant::now();
     c.nvidia_query = Some(|| Some(PRIMARY.replace("N/A", "23")));
     c.nvidia_power_query = Some(|| panic!("already has power"));
-    assert_eq!(find(&c.snapshot().groups[0], "GPU power").value, Some(23.));
+    assert_eq!(find(&c.snapshot().groups[1], "GPU power").value, Some(23.));
 }
 
 #[test]
@@ -818,6 +820,10 @@ fn nvidia_pci_identity_units_and_no_double_counting() {
     let mut c = Collector::at(t.0.path());
     c.nvidia_query = Some(|| Some(CSV.into()));
     let g = c.snapshot().groups;
+    let [summary, g @ ..] = g.as_slice() else {
+        panic!("missing graphics summary");
+    };
+    assert_eq!(summary.kind, "gpu_summary");
     assert_eq!(g.len(), 2);
     assert_eq!(g[0].label, "NVIDIA RTX A");
     assert_eq!(
@@ -828,13 +834,14 @@ fn nvidia_pci_identity_units_and_no_double_counting() {
             .collect::<Vec<_>>(),
         [Some(49.)]
     );
-    assert_eq!(find(&g[0], "Total GPU Power Draw").value, Some(72.75));
+    assert_eq!(find(summary, "Total GPU Power Draw").value, Some(72.75));
     assert_eq!(
         g[0].sensors
             .iter()
             .filter(|r| r.kind == Kind::Power)
-            .count(),
-        2
+            .map(|r| r.value)
+            .collect::<Vec<_>>(),
+        [Some(12.5)]
     );
     assert_eq!(find(&g[1], "GPU power limit").kind, Kind::Limit);
     assert_eq!(find(&g[1], "GPU fan speed").kind, Kind::Percent);
@@ -858,9 +865,11 @@ fn smi_only_malformed_conflicting_and_sleeping() {
     let mut c = Collector::at(t.0.path());
     c.nvidia_query = Some(|| Some(LINE.into()));
     let g = c.snapshot().groups;
-    assert_eq!(g[0].sensors.len(), 3);
+    assert_eq!(g[0].sensors.len(), 1);
     assert_eq!(find(&g[0], "Total GPU Power Draw").value, Some(0.));
-    assert_eq!(find(&g[0], "GPU temperature").value, Some(40.));
+    assert_eq!(g[1].sensors.len(), 2);
+    assert_eq!(find(&g[1], "GPU power").value, Some(0.));
+    assert_eq!(find(&g[1], "GPU temperature").value, Some(40.));
     c.nvidia_query = Some(|| Some(LINE.repeat(2)));
     assert!(c.snapshot().groups.is_empty());
     c.nvidia_query = Some(|| Some(LINE.replace("0000:", "01000000:")));

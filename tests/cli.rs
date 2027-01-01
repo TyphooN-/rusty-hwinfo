@@ -128,7 +128,7 @@ fn device_reports_and_help_use_six_views() {
     }
     for (arg, title, kinds) in [
         ("--cpu", "CPU", &["cpu", "cpu_power"][..]),
-        ("--graphics", "Graphics", &["gpu"][..]),
+        ("--graphics", "Graphics", &["gpu_summary", "gpu"][..]),
     ] {
         let text = cli(&[arg]);
         assert!(text.starts_with(&format!("Rusty HWInfo · {title}")));

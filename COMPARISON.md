@@ -8,7 +8,7 @@ All three implementations share the same hardware telemetry model, sensor semant
 
 | Repo | Form Factor & Stack | Target Environment |
 | --- | --- | --- |
-| **`omarchy-hwinfo`** | Omarchy desktop bar panel (`typhoon.hwinfo`: QML + Python collector + confined static C systemd readers) | Omarchy / Wayland desktop + headless Arch (`--readers-only` / `--sampler-only`) |
+| **`omarchy-hwinfo`** | Omarchy desktop bar panel (`typhoon.hwinfo`: QML panel, sensor collector and confined static C systemd readers) | Omarchy / Wayland desktop + headless Arch (`--readers-only` / `--sampler-only`) |
 | **`rusty-hwinfo`** | Rust TUI + standalone HWiNFO64-style GUI (`rusty-gui-hwinfo` via optional `egui`/`eframe`) + `hwinfo-bmc` CLI | Any Linux desktop, SSH session, or headless server (no Omarchy required) |
 | **`bloody-hwinfo`** | Native Blood implementation with full feature parity across sensors, memory timings, DRAM IC ID, power accounting, and inventory | Power users, overclockers, and Linux workstations/servers |
 

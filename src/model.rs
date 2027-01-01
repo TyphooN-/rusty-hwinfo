@@ -94,7 +94,7 @@ impl View {
         match self {
             Self::Hardware => false,
             Self::Cpu => matches!(g.kind, "cpu" | "cpu_power"),
-            Self::Graphics => g.kind == "gpu",
+            Self::Graphics => matches!(g.kind, "gpu_summary" | "gpu"),
             Self::Memory => g.kind == "memory",
             _ => true,
         }

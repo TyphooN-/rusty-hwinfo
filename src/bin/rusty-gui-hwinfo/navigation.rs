@@ -5,7 +5,7 @@ impl Page {
     pub(super) fn accepts(self, kind: &str) -> bool {
         match self {
             Self::Cpu => matches!(kind, "cpu" | "cpu_power"),
-            Self::Graphics => matches!(kind, "gpu" | "display"),
+            Self::Graphics => matches!(kind, "gpu_summary" | "gpu" | "display"),
             Self::Board => kind == "board",
             Self::Memory => kind == "memory",
             Self::Storage => kind == "storage",

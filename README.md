@@ -2,7 +2,7 @@
 
 Rusty HWInfo is a read-only Linux hardware monitor with a terminal interface,
 JSON reports and an optional native desktop app. Both binaries use the same
-Rust collectors. The terminal app works without a desktop, Python or Omarchy.
+Rust collectors. The terminal app works over SSH without a desktop or Omarchy.
 
 [Install and run](#install-and-run) · [Terminal controls](#terminal-views-and-controls) · [Desktop app](#desktop-app-optional)
 

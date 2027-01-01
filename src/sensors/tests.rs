@@ -41,6 +41,56 @@ fn find<'a>(g: &'a Group, label: &str) -> &'a Sensor {
 }
 
 #[test]
+fn graphics_summary_is_first_and_folds_independently_of_cards() {
+    use crate::model::{Model, Row, View};
+    let t = Tree::new();
+    for (i, power) in ["0", "12500000"].into_iter().enumerate() {
+        let chip = t.put(
+            &format!("devices/0000:0{i}:00.0/hwmon/hwmon{i}"),
+            &[("name", "amdgpu"), ("power1_input", power)],
+        );
+        t.link(&format!("class/hwmon/hwmon{i}"), &chip);
+    }
+    let mut m = Model::default();
+    let mut c = Collector::at(t.0.path());
+    m.update(c.snapshot());
+    m.view = View::Graphics;
+    assert_eq!(m.snapshot.groups[0].kind, "gpu_summary");
+    assert_eq!(m.view_counts(), (3, 3));
+    let summary = &m.snapshot.groups[0];
+    assert_eq!(summary.id, "graphics:power");
+    assert_eq!(summary.label, "Graphics Summary");
+    let total = find(summary, "Total GPU Power Draw");
+    assert_eq!(total.value, Some(12.5));
+    assert_eq!(total.source, "GPU × 2");
+    for g in &m.snapshot.groups[1..] {
+        assert_eq!(g.kind, "gpu");
+        assert_eq!(g.sensors[0].id, "power1_input");
+        m.collapsed.insert(g.id.clone());
+    }
+    t.put("class/hwmon/hwmon0", &[("power1_input", "2000000")]);
+    m.update(c.snapshot());
+    for view in [View::Graphics, View::Electrical, View::All] {
+        m.view = view;
+        let rows = m.rows();
+        let [
+            Row::Group(_, 1),
+            Row::Sensor(g, s, _),
+            Row::Group(_, 1),
+            Row::Group(_, 1),
+        ] = rows[..]
+        else {
+            panic!("expected summary, total and two folded cards");
+        };
+        assert_eq!(s.id, "total/gpu");
+        let stats = m.stats(g, s).unwrap();
+        assert_eq!((stats.min, stats.max, stats.avg), (12.5, 14.5, 13.5));
+    }
+    m.view = View::Temperature;
+    assert!(m.rows().is_empty());
+}
+
+#[test]
 fn pci_gpu_and_power_units() {
     let t = Tree::new();
     let dir = t.put(
@@ -58,10 +108,10 @@ fn pci_gpu_and_power_units() {
     t.link("class/hwmon/hwmon8", &dir);
     t.link("class/hwmon/hwmon9", &dir);
     let groups = t.read();
-    assert_eq!(groups.len(), 1);
-    let g = &groups[0];
+    assert_eq!(groups.len(), 2);
+    let g = &groups[1];
     assert_eq!(g.id, "gpu:0000:03:00.0");
-    assert_eq!(find(g, "Total GPU Power Draw").value, Some(28.5));
+    assert_eq!(find(&groups[0], "Total GPU Power Draw").value, Some(28.5));
     let p = find(g, "GPU power (PPT)");
     assert_eq!((p.value, p.method), (Some(28.5), "driver_avg"));
     assert_eq!(find(g, "GPU power (PPT) limit").value, Some(250.0));
@@ -73,9 +123,9 @@ fn pci_gpu_and_power_units() {
         &[("runtime_status", "suspended")],
     );
     assert!(
-        t.read()[0]
-            .sensors
+        t.read()
             .iter()
+            .flat_map(|g| &g.sensors)
             .all(|r| r.value.is_none() && r.status == "sleeping")
     );
 }

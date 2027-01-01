@@ -396,19 +396,7 @@ pub(super) fn add_totals(groups: &mut Vec<Group>) {
         }
     }
     let gpu: Reading = gpus.values().map(|v| v.value).sum();
-    let gpu_row = gpus.values().next().map(|v| {
-        (
-            v.group,
-            Sensor::new(
-                "total/gpu",
-                "Total GPU Power Draw",
-                Kind::Power,
-                gpu,
-                "sum",
-                &format!("GPU × {}", gpus.len()),
-            ),
-        )
-    });
+    let gpu_count = gpus.len();
     let title = "Total System Power Draw";
     if let Some(input) = platform.get("psys").filter(|v| v.value.is_ok()) {
         let (i, j) = (input.group, input.row);
@@ -416,7 +404,7 @@ pub(super) fn add_totals(groups: &mut Vec<Group>) {
         row.label = title.to_owned();
         row.source = format!("Platform (PSys) · {}", row.source);
     } else if !packages.is_empty()
-        && gpu_row.is_some()
+        && gpu_count > 0
         && !groups.iter().any(|g| {
             g.kind == "system"
                 && g.id.starts_with("hwmon:")
@@ -426,7 +414,7 @@ pub(super) fn add_totals(groups: &mut Vec<Group>) {
         })
     {
         let cpu: Reading = packages.values().map(|v| v.value).sum();
-        let source = format!("CPU × {} + GPU × {}", packages.len(), gpus.len());
+        let source = format!("CPU × {} + GPU × {gpu_count}", packages.len());
         let estimate = cpu.and_then(|c| gpu.map(|v| c + v));
         let mut system = Group::new("system:power", "system", "System", "CPU + GPU");
         system.sensors.push(Sensor::new(
@@ -439,8 +427,18 @@ pub(super) fn add_totals(groups: &mut Vec<Group>) {
         ));
         groups.push(system);
     }
-    if let Some((i, row)) = gpu_row {
-        groups[i].sensors.push(row);
+    if gpu_count > 0 {
+        let source = format!("GPU × {gpu_count}");
+        let mut summary = Group::new("graphics:power", "gpu_summary", "Graphics Summary", &source);
+        summary.sensors.push(Sensor::new(
+            "total/gpu",
+            "Total GPU Power Draw",
+            Kind::Power,
+            gpu,
+            "sum",
+            &source,
+        ));
+        groups.push(summary);
     }
 }
 

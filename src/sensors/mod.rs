@@ -279,6 +279,7 @@ impl Collector {
             "cpu_power",
             "cpu",
             "memory",
+            "gpu_summary",
             "gpu",
             "board",
             "supply",

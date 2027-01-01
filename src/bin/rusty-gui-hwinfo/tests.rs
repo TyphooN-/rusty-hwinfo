@@ -94,6 +94,41 @@ fn sensor_table_uses_new_samples_not_frame_count() {
 }
 
 #[test]
+fn graphics_summary_stays_above_folded_cards() {
+    let mut d = Desktop::default();
+    let mut data = snapshot(50., 1);
+    let mut summary = Group::new(
+        "graphics:power",
+        "gpu_summary",
+        "Graphics Summary",
+        "GPU × 1",
+    );
+    summary.sensors.push(Sensor::new(
+        "total/gpu",
+        "Total GPU Power Draw",
+        Kind::Power,
+        Ok(12.5),
+        "sum",
+        "GPU × 1",
+    ));
+    data.groups.insert(1, summary);
+    d.receive(data);
+    d.page = Page::Graphics;
+    d.model.collapsed.insert("gpu1".into());
+    for width in [720., 1150.] {
+        let rows = paint(&mut d, width);
+        // The graph caption contains both names. Match the actual table cells.
+        let pos = |label: &str| rows.iter().position(|s| s == label).unwrap();
+        let total = pos("Total GPU Power Draw");
+        let card = pos("+  Test GPU");
+        assert!(pos("−  Graphics Summary") < total && total < card);
+        let cells = &rows[total + 1..card];
+        assert_eq!(cells.iter().filter(|s| *s == "12.5 W").count(), 4);
+        assert!(!rows.iter().any(|s| s == "Fan speed" || s == "CPU Package"));
+    }
+}
+
+#[test]
 fn device_filter_search_and_inspector_share_the_live_session() {
     let mut d = Desktop::default();
     d.receive(snapshot(50., 1));
